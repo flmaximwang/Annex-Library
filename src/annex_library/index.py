@@ -22,8 +22,9 @@ Schema notes
 
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import json
-import os
 import re
 import sqlite3
 import time
@@ -33,7 +34,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterator, Sequence
 
-from .catalog import Attachment, ScanResult, Scanner, catalog_scope, head_revision
+from .catalog import (
+    Attachment,
+    ScanResult,
+    Scanner,
+    catalog_scope,
+    catalog_snapshot,
+    head_revision,
+)
 from .normalize import normalize_doi, normalize_tag, normalize_text
 
 SCHEMA_VERSION = 1
@@ -114,6 +122,72 @@ CREATE INDEX IF NOT EXISTS entries_work ON entries(work_id);
 """
 
 
+def _schema_statements() -> list[str]:
+    """Return the schema DDL; PRAGMAs are applied separately."""
+    statements = []
+    for statement in SCHEMA.split(";"):
+        statement = statement.strip()
+        if statement and not statement.upper().startswith("PRAGMA"):
+            statements.append(statement)
+    return statements
+
+
+def _is_corrupt(exc: sqlite3.DatabaseError) -> bool:
+    message = str(exc).lower()
+    return "malformed" in message or "not a database" in message
+
+
+def snapshot_digest(signatures: dict[str, tuple], revision: str) -> str:
+    """Fingerprint the catalog snapshot an index was built from.
+
+    ``signatures`` covers the Git blob id plus stat data of every catalog file,
+    so the digest changes on commits, worktree edits and untracked glances. It
+    is stored in ``meta`` and lets a new process prove an existing index is
+    still current instead of rebuilding it.
+    """
+    digest = hashlib.sha256(revision.encode("utf-8", "surrogateescape"))
+    for path in sorted(signatures):
+        digest.update(b"\0")
+        digest.update(path.encode("utf-8", "surrogateescape"))
+        digest.update(b"\0")
+        digest.update(repr(signatures[path]).encode("ascii"))
+    return digest.hexdigest()
+
+
+_INDEX_LOCKS: dict[str, threading.RLock] = {}
+_INDEX_LOCKS_GUARD = threading.Lock()
+
+
+def _thread_lock(path: Path) -> threading.RLock:
+    key = str(path.absolute())
+    with _INDEX_LOCKS_GUARD:
+        lock = _INDEX_LOCKS.get(key)
+        if lock is None:
+            lock = _INDEX_LOCKS[key] = threading.RLock()
+        return lock
+
+
+@contextmanager
+def index_lock(path: Path) -> Iterator[None]:
+    """Serialize index writers across processes *and* threads.
+
+    ``writes.py`` already takes ``fcntl.flock`` on the write lock file; index
+    writers take the same kind of lock on ``<index>.lock`` so simultaneous CLI
+    rebuilds cannot interleave. The per-path thread lock in front of the file
+    lock matters because two ``flock`` calls on separate descriptors of the same
+    file in one process would deadlock each other.
+    """
+    with _thread_lock(path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = Path(str(path) + ".lock")
+        with lock_path.open("a+b") as handle:
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
 @dataclass
 class IndexStats:
     entries: int
@@ -181,34 +255,112 @@ class Index:
             return None
         return row[0] if row else None
 
-    def build(self, *, files: dict[str, str] | None = None) -> IndexStats:
-        """Rebuild the index from scratch, atomically.
+    @contextmanager
+    def write_lock(self) -> Iterator[None]:
+        """Hold the cross-process lock that serializes index writers."""
+        with index_lock(self.path):
+            yield
 
-        The old file is kept until the new one is complete: the build writes to
-        a temporary sibling and swaps it in, so a failed build never leaves the
-        service without an index.
+    def fresh_stats(self, digest: str, revision: str) -> IndexStats | None:
+        """Return stats when the existing index matches this catalog snapshot.
+
+        Read-only and cheap: callers use it (under :meth:`write_lock`) to adopt
+        an index another process has just built instead of rebuilding it.
         """
+        if not self.exists():
+            return None
+        try:
+            with self.reading() as conn:
+                meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+        except sqlite3.Error:
+            return None
+        if meta.get("schema_version") != str(SCHEMA_VERSION):
+            return None
+        if meta.get("library_root") != str(self.library_root):
+            return None
+        if meta.get("library_revision") != revision:
+            return None
+        if meta.get("snapshot_digest") != digest:
+            return None
+        try:
+            return IndexStats(
+                entries=int(meta["entry_count"]),
+                attachments=int(meta["attachment_count"]),
+                diagnostics=int(meta["diagnostic_count"]),
+                duration_ms=0.0,
+                revision=revision,
+            )
+        except (KeyError, ValueError):
+            return None
+
+    def build(
+        self,
+        *,
+        files: dict[str, str] | None = None,
+        signatures: dict[str, tuple] | None = None,
+        revision: str | None = None,
+        digest: str | None = None,
+    ) -> IndexStats:
+        """Rebuild the index in place under the cross-process lock.
+
+        The rewrite is one SQLite transaction, so a crash leaves the previous
+        index intact and WAL readers keep their snapshot while it runs. An
+        in-place rewrite (rather than swapping in a temporary file) means a
+        long-lived MCP process keeps a valid database handle across rebuilds.
+        """
+        with self.write_lock():
+            return self._build(
+                files=files, signatures=signatures, revision=revision, digest=digest
+            )
+
+    def _build(
+        self,
+        *,
+        files: dict[str, str] | None = None,
+        signatures: dict[str, tuple] | None = None,
+        revision: str | None = None,
+        digest: str | None = None,
+    ) -> IndexStats:
+        """Rebuild without taking the lock; callers must hold :meth:`write_lock`."""
         started = time.perf_counter()
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.path.with_suffix(self.path.suffix + ".building")
-        for suffix in ("", "-wal", "-shm"):
-            candidate = Path(str(tmp_path) + suffix)
-            if candidate.exists():
-                candidate.unlink()
+        if signatures is None:
+            files, signatures = catalog_snapshot(self.library_root)
+        if revision is None:
+            revision = head_revision(self.library_root)
+        if digest is None:
+            digest = snapshot_digest(signatures, revision)
         scan = Scanner(self.library_root).scan(files)
+        counts = self._rewrite(scan, revision, digest)
+        return IndexStats(
+            entries=counts[0],
+            attachments=counts[1],
+            diagnostics=counts[2],
+            duration_ms=(time.perf_counter() - started) * 1000,
+            revision=revision,
+        )
 
-        conn = sqlite3.connect(str(tmp_path))
+    def _rewrite(
+        self, scan: ScanResult, revision: str, digest: str, *, retry: bool = True
+    ) -> tuple[int, int, int]:
+        conn = sqlite3.connect(str(self.path))
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute("PRAGMA journal_mode=OFF")
+            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA synchronous=OFF")
-            conn.executescript(SCHEMA)
+            conn.execute("PRAGMA foreign_keys=OFF")
+            conn.execute("PRAGMA busy_timeout=30000")
+            conn.execute("BEGIN IMMEDIATE")
+            for table in ("entries", "entry_tags", "attachments", "diagnostics", "meta"):
+                conn.execute(f"DROP TABLE IF EXISTS {table}")
+            for statement in _schema_statements():
+                conn.execute(statement)
             counts = _populate(conn, scan)
-            revision = scan.revision or head_revision(self.library_root)
             meta = {
                 "schema_version": str(SCHEMA_VERSION),
                 "library_root": str(self.library_root),
                 "library_revision": revision,
+                "snapshot_digest": digest,
                 "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "entry_count": str(counts[0]),
                 "attachment_count": str(counts[1]),
@@ -216,24 +368,47 @@ class Index:
                 "local_state": "probe",
             }
             conn.executemany("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", meta.items())
-            conn.commit()
+            conn.execute("COMMIT")
+            return counts
+        except sqlite3.DatabaseError as exc:
+            if not retry or not _is_corrupt(exc):
+                raise
+            # A malformed cache cannot be repaired: close it, drop the file and
+            # rebuild. Closing first matters because the recursive build creates
+            # a new file at the same path.
+            conn.close()
+            self.close()
+            for suffix in ("", "-wal", "-shm"):
+                Path(str(self.path) + suffix).unlink(missing_ok=True)
+            return self._rewrite(scan, revision, digest, retry=False)
         finally:
             conn.close()
-        with self._conn_lock:
-            self.close()
-            os.replace(tmp_path, self.path)
-        stats = IndexStats(
-            entries=counts[0],
-            attachments=counts[1],
-            diagnostics=counts[2],
-            duration_ms=(time.perf_counter() - started) * 1000,
-            revision=revision,
-        )
-        return stats
 
-    def refresh(self, files: dict[str, str], scopes: set[str], revision: str) -> IndexStats:
+    def refresh(
+        self,
+        files: dict[str, str],
+        scopes: set[str],
+        revision: str,
+        *,
+        digest: str | None = None,
+    ) -> IndexStats:
+        """Refresh changed bundles under the cross-process lock."""
+        with self.write_lock():
+            return self._refresh(files, scopes, revision, digest=digest)
+
+    def _refresh(
+        self,
+        files: dict[str, str],
+        scopes: set[str],
+        revision: str,
+        *,
+        digest: str | None = None,
+    ) -> IndexStats:
         """Publish only changed bundles, including Misc identifier peers."""
         started = time.perf_counter()
+        if digest is None:
+            _, signatures = catalog_snapshot(self.library_root)
+            digest = snapshot_digest(signatures, revision)
         misc_changed = any(scope.startswith("Misc/") for scope in scopes)
         selected = {
             path: oid for path, oid in files.items()
@@ -252,6 +427,7 @@ class Index:
                            for table in ("entries", "attachments", "diagnostics"))
             meta = {
                 "library_revision": revision,
+                "snapshot_digest": digest,
                 "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                 "entry_count": str(counts[0]),
                 "attachment_count": str(counts[1]),

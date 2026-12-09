@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, field
 
 from .catalog import catalog_scope, catalog_snapshot, head_revision
-from .index import Index, IndexStats
+from .index import Index, IndexStats, snapshot_digest
 
 
 @dataclass
@@ -34,7 +34,7 @@ class IndexManager:
     _signatures: dict[str, tuple] = field(default_factory=dict)
 
     def start(self) -> None:
-        self.refresh_now(force=True)
+        self.refresh_now()
         if self.watch and self._thread is None:
             self._thread = threading.Thread(target=self._watch_loop, name="annex-library-refresh", daemon=True)
             self._thread.start()
@@ -53,12 +53,20 @@ class IndexManager:
                 self.state.last_error = f"{type(exc).__name__}: {exc}"
 
     def refresh_now(self, *, force: bool = False) -> bool:
-        """Refresh changed bundles, or rebuild the entire index when forced."""
+        """Refresh changed bundles, or rebuild the entire index when forced.
+
+        A brand-new manager (every CLI process) has no stats, but its index may
+        already be current. The snapshot digest stored in ``meta`` proves that,
+        so the process adopts the existing index instead of rebuilding it. The
+        freshness check is repeated under the cross-process lock, which also
+        stops simultaneous stale rebuilds from racing each other.
+        """
         with self._lock:
             try:
                 root = self.index.library_root
                 revision = head_revision(root)
                 files, signatures = catalog_snapshot(root)
+                digest = snapshot_digest(signatures, revision)
                 scopes = {
                     scope for path in self._signatures.keys() | signatures.keys()
                     if self._signatures.get(path) != signatures.get(path)
@@ -69,10 +77,24 @@ class IndexManager:
                 if not force and existing and not scopes and revision == existing.revision and self.index.exists():
                     return False
                 self.state.rebuilding = True
-                if force or not existing or not self.index.exists():
-                    stats = self.index.build(files=files)
-                else:
-                    stats = self.index.refresh(files, scopes, revision)
+                with self.index.write_lock():
+                    if not force:
+                        adopted = self.index.fresh_stats(digest, revision)
+                        if adopted is not None:
+                            self._signatures = signatures
+                            self.state.built_at = self.index.path.stat().st_mtime
+                            self.state.generation += 1
+                            self.state.stats = adopted
+                            self.state.last_error = None
+                            return False
+                    if force or not existing or not self.index.exists():
+                        stats = self.index._build(
+                            files=files, signatures=signatures, revision=revision, digest=digest
+                        )
+                    else:
+                        stats = self.index._refresh(
+                            files, scopes, revision, digest=digest
+                        )
                 self._signatures = signatures
                 self.state.built_at = time.time()
                 self.state.generation += 1
@@ -88,7 +110,7 @@ class IndexManager:
 
     def ensure_fresh(self) -> bool:
         if self.state.stats is None or not self.index.exists():
-            return self.refresh_now(force=True)
+            return self.refresh_now()
         # Serve the published snapshot while the watchdog scans for changes.
         if self.watch and self._thread is not None:
             return False

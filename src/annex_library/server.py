@@ -19,14 +19,7 @@ from . import __version__
 from .config import Config
 from .index import Index
 from .refresh import IndexManager
-from .tools import (
-    ToolError,
-    annex_lib_check,
-    annex_lib_edit,
-    annex_lib_locate_attachments,
-    annex_lib_save,
-    annex_lib_search,
-)
+from .tool_table import TOOLS, make_tool_callable
 
 SERVICE_NAME = "annex-library"
 
@@ -59,136 +52,10 @@ and tracked attachments (including annex placeholders). Pass
 
 def build_server(manager: IndexManager) -> MCPServer:
     server = MCPServer(SERVICE_NAME, instructions=_INSTRUCTIONS, version=__version__)
-
-    @server.tool(
-        name="annex-lib-search",
-        title="Search the Annex Library",
-        description=(
-            "Search catalog records by exact DOI, exact ISBN, title keywords, coauthor surname, "
-            "inclusive captured date range, exact tags combined with AND, collection "
-            "or free text. ISBN matching is hyphen- and space-insensitive, and free text also "
-            "matches stored identifier values such as ISBN. Returns works grouped by work_id with "
-            "the directly matched version, each version's archive locator (relative glance path), "
-            "content revision, and tracked attachments. Set include_local_status=true to add "
-            "batched git-annex local content availability for the returned page."
-        ),
-    )
-    def search_tool(
-        doi: str | None = None,
-        isbn: str | None = None,
-        title: str | None = None,
-        author: str | None = None,
-        tags: list[str] | None = None,
-        captured_from: str | None = None,
-        captured_to: str | None = None,
-        collection: str | None = None,
-        text: str | None = None,
-        limit: int = 20,
-        offset: int = 0,
-        include_local_status: bool = False,
-        include_attachments: bool = True,
-    ) -> dict:
-        try:
-            return annex_lib_search(
-                manager,
-                doi=doi,
-                isbn=isbn,
-                title=title,
-                author=author,
-                tags=tags,
-                captured_from=captured_from,
-                captured_to=captured_to,
-                collection=collection,
-                text=text,
-                limit=limit,
-                offset=offset,
-                include_local_status=include_local_status,
-                include_attachments=include_attachments,
-            )
-        except ToolError as exc:
-            return {"error": {"code": exc.code, "message": str(exc), **exc.detail}}
-
-    @server.tool(
-        name="annex-lib-attachments",
-        title="Locate archived attachments for one record",
-        description=(
-            "Return the tracked attachments of one bundle by record path (or entry id), "
-            "with per-file role and, when refresh_local=true, a fresh filesystem probe "
-            "of git-annex local content so placeholders are reported as missing."
-        ),
-    )
-    def attachments_tool(
-        path: str | None = None,
-        entry_id: str | None = None,
-        refresh_local: bool = False,
-    ) -> dict:
-        try:
-            return annex_lib_locate_attachments(
-                manager, path=path, entry_id=entry_id, refresh_local=refresh_local
-            )
-        except ToolError as exc:
-            return {"error": {"code": exc.code, "message": str(exc), **exc.detail}}
-
-    @server.tool(
-        name="annex-lib-check",
-        title="Check archive structure",
-        description="Read-only structural validation of one path or the whole checkout.",
-    )
-    def check_tool(path: str | None = None) -> dict:
-        try:
-            return annex_lib_check(manager, path=path)
-        except ToolError as exc:
-            return {"error": {"code": exc.code, "message": str(exc), **exc.detail}}
-
-    @server.tool(
-        name="annex-lib-save",
-        title="Archive a prepared entry in any catalog collection",
-        description=(
-            "Archive one prepared record in any catalog collection. metadata.collection selects "
-            "DOI, ISBN, Misc, Bilibili, YouTube, Vimeo or SelfHosted: it is required for the video "
-            "collections and SelfHosted, and may be omitted for DOI (inferred from doi), ISBN "
-            "(from isbn) or Misc (from body). Pass SelfHosted explicitly: its metadata carries no "
-            "identifier, so a SelfHosted save without collection is archived as a Misc note. "
-            "metadata.body is always required and must be "
-            "nonempty Markdown; never pass id, because the service allocates Misc and SelfHosted "
-            "timestamp ids. The record layout follows the collection: DOI/DOI-<doi with / as _>/"
-            "<journal>-<author>-<date>-<title>/<source>-glance.md, ISBN/ISBN-<isbn>/<source>-"
-            "glance.md (an existing canonical ISBN-<isbn> directory with the same digits is reused), "
-            "SelfHosted/<UTC timestamp>/<source>-glance.md, Misc/<UTC timestamp>/<title>.md, and "
-            "<Platform>/<video_id>/<author>_<YYYY-MM-DD>_<short title>/summary.md. ISBN also needs "
-            "isbn and authors (url may be empty); videos need video_id without path separators or "
-            "whitespace, authors and a published date containing YYYY-MM-DD; SelfHosted accepts "
-            "optional authors. staged_files are absolute paths: Markdown (.md) is committed as an "
-            "ordinary Git file and everything else goes to git-annex, with an existing path "
-            "reused only when its content is byte-identical. A save with nothing new returns "
-            "unchanged; reuse request_id to make retries replay-safe, because a repeated request "
-            "returns the original commit with replayed: true."
-        ),
-    )
-    def save_tool(metadata: dict, staged_files: list[str] | None = None, request_id: str | None = None) -> dict:
-        try:
-            return annex_lib_save(manager, metadata=metadata, staged_files=staged_files, request_id=request_id)
-        except ToolError as exc:
-            return {"error": {"code": exc.code, "message": str(exc), **exc.detail}}
-
-    @server.tool(
-        name="annex-lib-edit",
-        title="Patch one catalog record",
-        description="Patch one catalog YAML record using a search result's path and revision.",
-    )
-    def edit_tool(
-        path: str,
-        revision: str,
-        field_updates: dict,
-        request_id: str | None = None,
-    ) -> dict:
-        try:
-            return annex_lib_edit(
-                manager, path=path, revision=revision, field_updates=field_updates, request_id=request_id
-            )
-        except ToolError as exc:
-            return {"error": {"code": exc.code, "message": str(exc), **exc.detail}}
-
+    for spec in TOOLS:
+        server.tool(name=spec.name, title=spec.title, description=spec.description)(
+            make_tool_callable(spec, manager)
+        )
     return server
 
 

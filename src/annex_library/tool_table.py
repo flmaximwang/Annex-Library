@@ -314,15 +314,35 @@ def _add_argument(parser: argparse.ArgumentParser, param: Param) -> None:
     parser.add_argument(option, **kwargs)
 
 
-def build_cli_parser(prog: str = "annex-lib") -> argparse.ArgumentParser:
-    """Build the CLI parser: one subcommand per tool, one flag per parameter."""
-    parser = argparse.ArgumentParser(
+def build_cli_parser(
+    prog: str = "annex-lib",
+    *,
+    common: argparse.ArgumentParser | None = None,
+    parser_class: type[argparse.ArgumentParser] = argparse.ArgumentParser,
+) -> argparse.ArgumentParser:
+    """Build the CLI parser: one subcommand per tool, one flag per parameter.
+
+    ``common`` is an optional parent parser whose flags (``--library`` and
+    ``--index`` for the real CLI) are accepted both before and after the
+    subcommand. ``parser_class`` lets the caller substitute a parser that
+    reports usage errors as JSON.
+    """
+    parents = [common] if common is not None else []
+    parser = parser_class(
         prog=prog,
         description="Annex Library command line, generated from the shared tool table.",
+        parents=parents,
     )
-    subparsers = parser.add_subparsers(dest="command", required=True, metavar="command")
+    subparsers = parser.add_subparsers(
+        dest="command", required=True, metavar="command", parser_class=parser_class
+    )
     for spec in TOOLS:
-        subparser = subparsers.add_parser(spec.command, help=spec.title, description=spec.description)
+        subparser = subparsers.add_parser(
+            spec.command,
+            parents=parents,
+            help=spec.title,
+            description=spec.description,
+        )
         for param in spec.params:
             _add_argument(subparser, param)
     return parser

@@ -96,8 +96,13 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
+def status_payload(manager: IndexManager) -> dict:
+    """Return the status document shared by ``--status`` and ``annex-lib status``."""
+    return {"version": __version__, **manager.describe()}
+
+
 def json_status(manager: IndexManager) -> str:
-    return json.dumps({"version": __version__, **manager.describe()}, ensure_ascii=False, indent=2)
+    return json.dumps(status_payload(manager), ensure_ascii=False, indent=2)
 
 
 if __name__ == "__main__":  # pragma: no cover

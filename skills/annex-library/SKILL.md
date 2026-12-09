@@ -29,7 +29,7 @@ from an older build.
 
 ```sh
 # Install once
-uv tool install --from git+https://github.com/flmaximwang/Annex-Library.git annex-lib
+uv tool install git+https://github.com/flmaximwang/Annex-Library.git
 
 # Or run without installing
 uvx --from git+https://github.com/flmaximwang/Annex-Library.git annex-lib --version

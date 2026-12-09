@@ -2,7 +2,59 @@
 
 All notable changes to Annex Library are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/): the public surface is the MCP tool
-set, its arguments and its result shapes.
+set and the `annex-lib` command surface, with their arguments and result shapes.
+
+## [0.3.0] - 2026-12-09
+
+Annex Library gains a scriptable entry point and an agent skill while keeping
+the MCP server: both surfaces come from one tool table, and short-lived
+processes can now share the SQLite index safely without rebuilding it when it
+is already fresh.
+
+### Added
+
+- **`annex-lib` CLI.** One command per process, one JSON document on stdout,
+  one exit code. `search`, `attachments`, `check`, `save` and `edit` mirror the
+  MCP tools; `status` reports the resolved Library, index and freshness. The
+  Library is resolved from `--library`, then `$ANNEX_LIBRARY_ROOT`, then the Git
+  root of the current directory when it looks like a Library, then
+  `~/digitalmind/Library`. Object arguments accept inline JSON, `@file` or
+  stdin, and `--version` prints the package version.
+- **One tool table.** `src/annex_library/tool_table.py` now defines each tool's
+  name, parameters and description once; MCP registration and the argparse CLI
+  are generated from it, so the two surfaces cannot drift.
+- **`annex-library` skill.** `skills/annex-library/SKILL.md` documents what
+  `--help` cannot: what counts as a record, the write and retry contract,
+  validation rules, exit codes and which Library is in use. It declares a
+  minimum CLI version of 0.3.0.
+- **Measured CLI latency.** `docs/measurements-cli-latency.md` records the
+  measurement method, machine, Library and per-case sample sizes.
+
+### Changed
+
+- The MCP tools and `annex-lib` subcommands now come from one tool table and
+  return the same JSON payloads, so a call made through either surface is
+  validated and reported identically.
+- The version reported by `annex-lib --version`, `--status` and MCP
+  `serverInfo` is 0.3.0.
+
+### Fixed
+
+- **Cross-process index writes.** Index writers serialize with `fcntl.flock` on
+  `<index>.lock` (the same pattern as the Library write lock). A rebuild is
+  written in place in one transaction, so concurrent CLI processes and a live
+  MCP server cannot interleave rebuilds or invalidate a reader's snapshot.
+- **No rebuild for a fresh index.** A new process adopts an existing index when
+  its stored snapshot digest matches the catalog, instead of rebuilding on every
+  invocation. The check is repeated under the cross-process lock, so
+  simultaneous stale rebuilds collapse into one.
+
+### Performance
+
+Measured on 2026-12-09 on the 2,386-work Library: a warm `status` run fell from
+about 1.58 s to 0.93 s and a warm `search` from about 1.65 s to 0.77 s. A missing
+or stale index still costs one full build (about 1.5 s wall clock including
+startup). Figures and method: `docs/measurements-cli-latency.md`.
 
 ## [0.2.0] - 2026-11-26
 

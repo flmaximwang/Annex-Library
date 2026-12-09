@@ -1,36 +1,117 @@
 # Annex Library
 
-Annex Library is a Model Context Protocol (MCP) server for managing a local git-annex library. The server searches the catalog, locates attachments, validates archive records, saves prepared entries for every catalog collection, and edits catalog metadata.
+Annex Library provides a local git-annex library through two equivalent surfaces
+built from one tool table: a Model Context Protocol (MCP) server and the
+`annex-lib` one-shot CLI. An agent skill documents the catalog rules those
+surfaces enforce. Both surfaces search the catalog, locate attachments, validate
+archive records, save prepared entries for every catalog collection, and edit
+catalog metadata.
 
-The server builds a SQLite index from catalog Markdown and tracked files. It stores the index outside the library checkout and can rebuild it from the checkout.
+Both surfaces share a SQLite index built from catalog Markdown and tracked
+files. The index lives outside the library checkout and can be rebuilt from the
+checkout.
+
+## Requirements
+
+Python 3.11 or later, Git, git-annex, and an existing library checkout that
+follows the [catalog layout](docs/CATALOG.md). `uv` installs the Python package,
+not git-annex.
 
 ## Installation
 
-Requires Python 3.11 or later, Git, git-annex, and an existing library checkout that follows the [catalog layout](docs/CATALOG.md).
+### CLI and MCP server with uv
+
+Install both executables (`annex-lib` and `annex-library-mcp`) from Git:
+
+```sh
+uv tool install git+https://github.com/flmaximwang/Annex-Library.git
+```
+
+Or from a local checkout:
+
+```sh
+git clone https://github.com/flmaximwang/Annex-Library.git
+cd Annex-Library
+uv tool install .
+```
+
+To run the CLI without installing it:
+
+```sh
+uvx --from git+https://github.com/flmaximwang/Annex-Library.git annex-lib --version
+```
+
+`uv tool dir --bin` prints the directory that receives the executables (usually
+`~/.local/bin`); use it when an MCP client needs an absolute command path.
+
+### Development checkout
 
 ```sh
 git clone https://github.com/flmaximwang/Annex-Library.git
 cd Annex-Library
 python3 -m venv .venv
-.venv/bin/python -m pip install .
+.venv/bin/python -m pip install -e '.[dev]'
 ```
+
+## Two entry points, one rule set
+
+| Surface | Entry point | Use it when |
+| --- | --- | --- |
+| MCP server | `annex-library-mcp` over stdio | A long-lived MCP client should expose the tools as part of its own session and you can edit that client's configuration. |
+| CLI | `annex-lib <command>` | You are in a shell or a script, or an agent needs one call per process and one JSON document back. It needs no MCP configuration and works at project level. |
+| Skill | [`skills/annex-library/SKILL.md`](skills/annex-library/SKILL.md) | An agent loads skills rather than MCP tools; the skill carries the catalog rules, write contract and retry semantics on top of the CLI. It requires `annex-lib` 0.3.0 or newer. |
+
+The MCP registrations and the CLI parser are generated from the same tool table
+(`src/annex_library/tool_table.py`), so tool names, arguments and descriptions
+cannot drift. The CLI subcommand is the MCP tool name without the `annex-lib-`
+prefix, and both return the same payloads.
+
+The skill is documentation only. The file lives at
+`skills/annex-library/SKILL.md`; how a client discovers and loads skills is
+client-specific (for example, some clients read a directory under the Git root),
+so link or copy it where your client expects it. This repository does not assume
+automatic discovery from `skills/`.
 
 ## MCP setup
 
-Add the following entry to the MCP client's configuration. Replace both paths with absolute paths on your machine.
+Add the following entry to the MCP client's configuration. Replace both paths
+with absolute paths on your machine; the executable is in `uv tool dir --bin`
+(or `.venv/bin` for the development checkout).
 
 ```json
 {
   "mcpServers": {
     "annex-library": {
-      "command": "/path/to/Annex-Library/.venv/bin/annex-library-mcp",
+      "command": "/path/to/uv-tool-bin/annex-library-mcp",
       "args": ["--library", "/path/to/Library"]
     }
   }
 }
 ```
 
-The server uses stdio. Pass `--index /path/to/index.sqlite3` to use a separate cache for the checkout. To build the index and inspect its status, run `.venv/bin/annex-library-mcp --library /path/to/Library --status`.
+The server uses stdio. Pass `--index /path/to/index.sqlite3` to use a separate
+cache for the checkout. To build the index and inspect its status without an MCP
+client, run `annex-library-mcp --library /path/to/Library --status` (or
+`annex-lib status --library /path/to/Library`).
+
+## CLI usage
+
+```sh
+annex-lib --version
+annex-lib status --library /path/to/Library
+annex-lib search --library /path/to/Library --title "conductive protein heme"
+annex-lib check --library /path/to/Library --path DOI
+```
+
+`annex-lib` resolves the Library in this order: `--library PATH`, then
+`$ANNEX_LIBRARY_ROOT`, then the Git root of the current directory when it looks
+like a Library, then `~/digitalmind/Library`. Run `annex-lib <command> --help`
+for flags and defaults; the [skill](skills/annex-library/SKILL.md) covers the
+catalog rules, required metadata and exit codes.
+
+Every invocation prints one JSON document on stdout, including failures, and
+exits non-zero on error. Object arguments accept inline JSON, `@path/to/file.json`
+or `-` for stdin.
 
 ## Tools
 
@@ -48,13 +129,34 @@ Save and edit return the record locator and local commit SHA on a committed chan
 
 For example, call `annex-lib-search` with `{"title": "conductive protein heme", "include_local_status": true}` to find matching works and include current attachment availability.
 
+## CLI latency
+
+These wall-clock figures are measured, not estimated. They cover a whole
+`annex-lib` process against a 2,386-work, 4,854-attachment Library on an Apple
+M1 Max / CPython 3.14.3, median with `[min–max]` (2026-12-09; full method and
+per-case sample sizes in
+[docs/measurements-cli-latency.md](docs/measurements-cli-latency.md)):
+
+| Command | No index (build) | Fresh index, first run | Warm, non-stale | Stale index |
+| --- | --- | --- | --- | --- |
+| `status` | 1.65 s `[1.56–1.89]` | 1.08 s `[0.95–1.09]` | 0.93 s `[0.89–1.18]` | 1.49 s `[1.46–1.51]` |
+| `search` | 1.47 s `[1.47–1.56]` | 0.78 s `[0.73–0.84]` | 0.77 s `[0.73–0.96]` | 1.50 s `[1.36–1.76]` |
+
+A new process adopts an existing index when its snapshot digest matches instead
+of rebuilding it, which is why a warm run is cheaper than the build. A missing
+or stale index still costs one full build (about 1.0–1.15 s of build work plus
+startup). Expect different numbers on another machine or Library.
+
 ## Versions
 
-Releases are tagged `v<version>` and announced on the [releases page](https://github.com/flmaximwang/Annex-Library/releases); the current version also appears in `--status` and in MCP `serverInfo`. Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
+Releases are tagged `v<version>` and announced on the
+[releases page](https://github.com/flmaximwang/Annex-Library/releases). The
+current version appears in `annex-lib --version`, in the `--status` document,
+and in MCP `serverInfo`. Changes are recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ## Tests
 
 ```sh
-.venv/bin/python -m pip install '.[dev]'
+.venv/bin/python -m pip install -e '.[dev]'
 .venv/bin/python -m pytest
 ```

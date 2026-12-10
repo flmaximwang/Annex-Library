@@ -7,13 +7,64 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-from .catalog import MISC_ID_RE, VIDEO_COLLECTIONS, Scanner, catalog_snapshot, doi_from_bundle, split_frontmatter
-from .normalize import normalize_doi, parse_iso_date
+from .catalog import MISC_ID_RE, VIDEO_COLLECTIONS, Scanner, catalog_snapshot, split_frontmatter
+from .normalize import parse_iso_date
+from .spec import DEFAULT_CONFIG, FORMATS, CatalogSpec, load_spec, parse_spec
 
+DEFAULT_SPEC = parse_spec(DEFAULT_CONFIG, source="default")
+
+# Kept for ``writes`` (save paths) until the write path is config-driven too.
 DOI = re.compile(r"10\.\d{4,}/[^\s/]+(?:/[^\s/]+)*\Z", re.I)
 ISBN_NAME = re.compile(r"ISBN-([0-9]+(?:-[0-9]+)*(?:-[Xx]|[Xx])?)\Z")
 ISBN_PREFIX = re.compile(r"ISBN-([0-9]+(?:-[0-9]+)*[Xx]?)")
 VIDEO_NAME = re.compile(r".+_(\d{4}-\d{2}-\d{2})_.+\Z")
+
+#: Rule names for a bundle name that matches no configured pattern, or whose
+#: captured identifier fails its format. The collection-specific names keep
+#: diagnostics stable for the seven built-in collections.
+_NAME_RULES = {
+    "DOI": "doi.name",
+    "ISBN": "isbn.name",
+    "Misc": "misc.name",
+    "SelfHosted": "selfhosted.name",
+    **{collection: "video.bundle" for collection in VIDEO_COLLECTIONS},
+}
+_NAME_RULE_NAMES = frozenset(_NAME_RULES.values()) | {"bundle.name"}
+
+#: Rule names for a frontmatter field that disagrees with the bundle.
+_FIELD_RULES = {
+    "DOI": "doi.bundle",
+    "ISBN": "isbn.bundle",
+    "Misc": "misc.id",
+    "SelfHosted": "selfhosted.id",
+    **{collection: "video.id" for collection in VIDEO_COLLECTIONS},
+}
+
+_FIELD_PROBLEMS = {
+    "DOI": (
+        "DOI differs from the bundle identifier or is invalid",
+        "Use the DOI encoded in the bundle name.",
+    ),
+    "ISBN": (
+        "isbn differs from the bundle identifier",
+        "Use the ISBN encoded in the bundle name.",
+    ),
+    "Misc": (
+        "Misc id must equal its UTC timestamp directory",
+        "Preserve the timestamp directory and set id to its name.",
+    ),
+    "SelfHosted": (
+        "SelfHosted id must equal its bundle directory",
+        "Preserve the server-assigned timestamp directory.",
+    ),
+    **{
+        collection: (
+            "Video id differs from the platform directory",
+            "Use the platform identifier encoded in the path.",
+        )
+        for collection in VIDEO_COLLECTIONS
+    },
+}
 
 BOOK_OPTIONAL_STRINGS = {
     "publisher",
@@ -73,51 +124,84 @@ def issue(path: str, rule: str, message: str, repair: str, *, severity: str = "e
     return {"path": path, "rule": rule, "severity": severity, "message": message, "repair": repair}
 
 
-def validate_metadata(path: str, collection: str, fields: dict, *, writing: bool = False) -> list[dict]:
-    """Validate a record's own fields. Legacy records allow missing write fields."""
+def _labels(collection: str, spec: CatalogSpec) -> list[str]:
+    """Human-readable bundle patterns configured for one collection."""
+    rules = spec.collection(collection)
+    if rules is None:
+        return ["<none>"]
+    return [rule.label or rule.pattern.pattern for rule in rules.bundles]
+
+
+def validate_metadata(
+    path: str,
+    collection: str,
+    fields: dict,
+    *,
+    writing: bool = False,
+    spec: CatalogSpec | None = None,
+) -> list[dict]:
+    """Validate a record's own fields against the configured catalog rules.
+
+    Legacy records may omit write-only fields; the same rules become errors
+    when ``writing`` is set, so ``save`` and ``edit`` refuse what ``check``
+    only warns about.
+    """
     problems = []
+    spec = spec or DEFAULT_SPEC
 
     def report(rule: str, message: str, fix: str) -> None:
         problems.append(issue(path, rule, message, fix, severity="error" if writing else "warning"))
 
-    common = {"source", "url", "published", "captured", "stage", "tags"}
-    required = common | {"title"}
-    optional_url = False
-    if collection == "DOI":
-        required |= {"authors", "version_type"}
-        bundle = path.split("/")[1]
-        identifier = fields.get("doi", fields.get("DOI"))
-        if bundle.startswith("DOI-"):
-            required.add("doi")
-            if identifier and (not isinstance(identifier, str) or not DOI.fullmatch(normalize_doi(identifier))
-                               or normalize_doi(identifier).replace("/", "_") != bundle[4:].casefold()):
-                report("doi.bundle", "DOI differs from the bundle identifier or is invalid", "Use the DOI encoded in the bundle name.")
-        elif bundle.startswith("PMID-"):
-            required.add("pmid")
-        elif bundle.startswith("arXiv-"):
-            required.add("arxiv_id")
-    elif collection == "Misc":
-        required.add("id")
-        if "id" in fields and (not isinstance(fields["id"], str) or not MISC_ID_RE.fullmatch(fields["id"]) or fields["id"] != path.split("/")[1]):
+    if not spec.enabled(collection):
+        return problems
+
+    parts = path.split("/")
+    bundle = parts[1] if len(parts) > 1 else ""
+    required = set(spec.required_for(collection, bundle))
+    optional_url = "url" not in required
+    rule = spec.match(collection, bundle)
+    if rule is None:
+        report(
+            _NAME_RULES.get(collection, "bundle.name"),
+            "Bundle name does not match any configured rule",
+            "Use one of the configured bundle patterns: " + ", ".join(_labels(collection, spec)) + ".",
+        )
+    else:
+        identifier = rule.identifier(bundle)
+        reason = (
+            FORMATS[rule.format].validate(identifier)
+            if identifier is not None
+            else "the pattern captures no identifier"
+        )
+        if reason is not None:
+            report(
+                _NAME_RULES.get(collection, "bundle.name"),
+                f"Bundle identifier is invalid: {reason}",
+                "Use one of the configured bundle patterns: " + ", ".join(_labels(collection, spec)) + ".",
+            )
+        elif collection in {"DOI", "ISBN"}:
+            value = fields.get(rule.field) if rule.field else None
+            if value is None and rule.field == "doi":
+                value = fields.get("DOI")
+            if value and not FORMATS[rule.format].matches(value, identifier):
+                message, fix = _FIELD_PROBLEMS.get(
+                    collection,
+                    ("Identifier differs from the bundle", "Use the identifier encoded in the bundle name."),
+                )
+                report(_FIELD_RULES.get(collection, "bundle.identifier"), message, fix)
+    if collection == "Misc":
+        value = fields.get("id")
+        if "id" in fields and (
+            not isinstance(value, str)
+            or not MISC_ID_RE.fullmatch(value)
+            or value != bundle
+        ):
             report("misc.id", "Misc id must equal its UTC timestamp directory", "Preserve the timestamp directory and set id to its name.")
-    elif collection == "ISBN":
-        required |= {"isbn", "authors"}
-        required.discard("url")
-        optional_url = True
-        bundle = path.split("/")[1]
-        value = canonical_isbn(fields.get("isbn"))
-        if "isbn" in fields and value is None:
-            report("isbn.invalid", "isbn must be a valid ISBN-10 or ISBN-13", "Use the ISBN printed in the book, hyphens allowed.")
-        elif value is not None and not bundle.startswith("ISBN-"):
-            report("isbn.bundle", "book bundle must be named ISBN-<isbn>", "Rename the bundle after the ISBN it archives.")
-        elif value is not None and isbn_digits(bundle[4:]) != isbn_digits(value):
-            report("isbn.bundle", "isbn differs from the bundle identifier", "Use the ISBN encoded in the bundle name.")
     elif collection == "SelfHosted":
-        if "id" in fields and fields["id"] != path.split("/")[1]:
+        if "id" in fields and fields["id"] != bundle:
             report("selfhosted.id", "SelfHosted id must equal its bundle directory", "Preserve the server-assigned timestamp directory.")
     elif collection in VIDEO_COLLECTIONS:
-        required.add("video_id")
-        if "video_id" in fields and fields["video_id"] != path.split("/")[1]:
+        if "video_id" in fields and fields["video_id"] != bundle:
             report("video.id", "Video id differs from the platform directory", "Use the platform identifier encoded in the path.")
     for key in sorted(required - fields.keys()):
         if not writing and (key in {"work_id", "version_type", "video_id", "authors", "title", "isbn"}):
@@ -181,38 +265,48 @@ def _valid_publication(value: object, *, partial_dates: bool = False) -> bool:
     return False
 
 
-def check_catalog(root: Path) -> tuple[set[str], list[dict]]:
+def check_catalog(root: Path, spec: CatalogSpec | None = None) -> tuple[set[str], list[dict]]:
+    spec = spec or load_spec(root)
     files, _ = catalog_snapshot(root)
     scanner = Scanner(root)
     scan = scanner.scan(files)
     problems = []
+    disabled: set[tuple[str, str]] = set()
     isbn_groups = defaultdict(set)
     isbn_bundles = {"/".join(path.split("/")[:2]) for path in files if path.startswith("ISBN/")}
     records = {entry.bundle for entry in scan.entries if entry.record_path}
-    for bundle in sorted(isbn_bundles):
-        name = bundle.split("/")[1]
-        # Legacy book bundles predate ISBN validation: their directory names
-        # stay readable and only warn, so an old checkout is never un-checkable.
-        severity = "error" if bundle in records else "warning"
-        prefix = ISBN_PREFIX.match(name)
-        if prefix:
-            isbn_groups[prefix[1].replace("-", "").upper()].add(bundle)
-        digits = prefix[1].replace("-", "").upper() if prefix else ""
-        if (
-            not ISBN_NAME.fullmatch(name)
-            or len(digits) not in {10, 13}
-            or not isbn_checksum_valid(digits)
-        ):
-            suggestion = prefix[0] if prefix else "ISBN-<10- or 13-digit ISBN>"
-            problems.append(
-                issue(
-                    bundle,
-                    "isbn.name",
-                    "Invalid ISBN directory name, check digit, or suffix",
-                    f"Verify the ISBN and reconcile the bundle under {suggestion}.",
-                    severity=severity,
-                )
+    if spec.enabled("ISBN"):
+        for bundle in sorted(isbn_bundles):
+            name = bundle.split("/")[1]
+            # Legacy book bundles predate ISBN validation: their directory
+            # names stay readable and only warn, so an old checkout is never
+            # un-checkable. A glance makes the bundle adopted, hence an error.
+            severity = "error" if bundle in records else "warning"
+            prefix = ISBN_PREFIX.match(name)
+            if prefix:
+                isbn_groups[prefix[1].replace("-", "").upper()].add(bundle)
+            if bundle in records:
+                # validate_metadata reports the record's bundle name; those
+                # diagnostics are upgraded to errors below.
+                continue
+            rule = spec.match("ISBN", name)
+            identifier = rule.identifier(name) if rule is not None else None
+            reason = (
+                FORMATS[rule.format].validate(identifier)
+                if rule is not None and identifier is not None
+                else "does not match any configured ISBN bundle pattern"
             )
+            if reason is not None:
+                suggestion = prefix[0] if prefix else "ISBN-<10- or 13-digit ISBN>"
+                problems.append(
+                    issue(
+                        bundle,
+                        "isbn.name",
+                        "Invalid ISBN directory name, check digit, or suffix",
+                        f"Verify the ISBN and reconcile the bundle under {suggestion}.",
+                        severity=severity,
+                    )
+                )
     for peers in isbn_groups.values():
         if len(peers) > 1:
             bundle_names = sorted(peers)
@@ -233,18 +327,35 @@ def check_catalog(root: Path) -> tuple[set[str], list[dict]]:
         path = entry.record_path
         if not path:
             continue
+        if not spec.enabled(entry.collection):
+            key = (entry.collection, entry.bundle)
+            if key not in disabled:
+                disabled.add(key)
+                problems.append(
+                    issue(
+                        entry.bundle,
+                        "collection.disabled",
+                        f"Collection {entry.collection} is not enabled by config.toml",
+                        f"Add [collections.{entry.collection}] to config.toml, or move the entry out of the checkout.",
+                        severity="warning",
+                    )
+                )
+            continue
         text, read_error = scanner._read(path)
         fields, _, yaml_error = split_frontmatter(text)
         error = read_error or yaml_error
         if error:
             problems.append(issue(path, "frontmatter.yaml", error, "Repair the delimited YAML mapping."))
         else:
-            problems.extend(validate_metadata(path, entry.collection, fields or {}))
+            entry_problems = validate_metadata(path, entry.collection, fields or {}, spec=spec)
+            if entry.kind == "misc-legacy":
+                entry_problems = [p for p in entry_problems if p["rule"] != "misc.name"]
+            for problem in entry_problems:
+                if problem["rule"] in _NAME_RULE_NAMES:
+                    problem["severity"] = "error"
+            problems.extend(entry_problems)
         if entry.collection == "DOI":
-            bundle_name = entry.bundle.split("/")[1]
-            if not ((bundle_name.startswith("DOI-") and DOI.fullmatch(doi_from_bundle(bundle_name).replace("_", "/", 1))) or re.fullmatch(r"PMID-\d+|arXiv-[^/\s]+", bundle_name)):
-                problems.append(issue(path, "doi.name", "Invalid paper bundle identifier", "Use DOI-<DOI with / encoded as _>, PMID-<id>, or arXiv-<id>."))
-            identifier = entry.doi_norm or bundle_name.casefold()
+            identifier = entry.doi_norm or entry.bundle.split("/")[1].casefold()
         elif entry.collection == "Misc":
             if entry.kind == "misc-legacy":
                 problems.append(issue(path, "misc.layout", "Legacy flat Misc record", "Use a timestamp bundle for new entries.", severity="warning"))
@@ -267,6 +378,8 @@ def check_catalog(root: Path) -> tuple[set[str], list[dict]]:
                 problems.append(issue(path, "identifier.collision", f"{collection} identifier {identifier} is shared by {', '.join(records)}", "Verify which records represent distinct versions and reconcile the identifier."))
 
     for diagnostic in scan.diagnostics:
+        if not spec.enabled(diagnostic["path"].split("/")[0]):
+            continue
         if "ambiguous Misc id" in diagnostic["message"] or "glances in one bundle" in diagnostic["message"]:
             continue
         problems.append(issue(diagnostic["path"], "bundle.layout", diagnostic["message"], "Review the archive directory against its collection layout.", severity=diagnostic["severity"]))

@@ -16,6 +16,7 @@ from .catalog import annex_present_paths, probe_local_present
 from .index import Index, Query, lookup_by_path, refresh_local_state, search
 from .normalize import parse_iso_date
 from .refresh import IndexManager
+from .spec import SpecError, load_spec
 from .validation import check_catalog
 from .writes import WriteError, edit_record, save_record
 
@@ -208,7 +209,11 @@ def annex_lib_check(manager: IndexManager, *, path: str | None = None) -> dict:
     if selected.is_absolute() or ".." in selected.parts or "\x00" in str(selected):
         raise ToolError("path must be relative to the Library checkout", code="invalid_argument")
     root = manager.index.library_root
-    files, diagnostics = check_catalog(root)
+    try:
+        spec = load_spec(root)
+    except SpecError as exc:
+        raise ToolError(str(exc), code="invalid_config") from exc
+    files, diagnostics = check_catalog(root, spec=spec)
     prefix = selected.as_posix()
     if prefix != ".":
         if not (root / selected).exists() and not any(p == prefix or p.startswith(prefix + "/") for p in files):
@@ -218,6 +223,7 @@ def annex_lib_check(manager: IndexManager, *, path: str | None = None) -> dict:
         "path": prefix,
         "ok": not any(d["severity"] == "error" for d in diagnostics),
         "diagnostics": diagnostics,
+        "config": spec.describe(),
     }
 
 

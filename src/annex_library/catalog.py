@@ -1,64 +1,54 @@
 """Catalog entry discovery for the Annex Library.
 
-Selectors were derived from the historical sample of the production checkout
-(2026-11 revision, 3959 tracked files). See ``docs/CATALOG.md`` for the
-evidence table.
+Every bundle across all seven collections uses a fixed pair of files at the
+bundle root:
 
-``DOI/<bundle>/``
-    One entry per DOI bundle, ``DOI-<doi with / replaced by _>``. The catalog
-    record is the *glance*: ``<JOURNAL>-<FirstAuthor>-<YYYY-MM-DD>-<Short-Title>/
-    <source>-glance.md``. ``*-notes.md``, ``skill/**`` and ``assets/**`` are
-    outside the catalog. A bundle with no glance is still a searchable
-    attachment-only entry (its metadata is derived from archived filenames).
+* ``metadata.json`` — structured catalog metadata (the single source of truth)
+* ``summary.md`` — pure Markdown notes/summary (no YAML frontmatter)
 
-``ISBN/<bundle>/``
-    One entry per book bundle ``ISBN-<isbn>``. The catalog record is the
-    ``<source>-glance.md`` file at the bundle root; chapter distillation
-    markdown (``ch01/verified.md``, ``skills/*/SKILL.md``, ``.cangjie/**``)
-    remains an attachment. A bundle without a glance stays searchable with
-    metadata derived from archived filenames and a warning.
-
-``Misc/<YYYYMMDDTHHMMSS.ffffffZ>/``
-    One entry per UTC-timestamp bundle; the single topic-named markdown file is
-    the record. A stray flat ``Misc/<date>_<slug>.md`` is accepted as a legacy
-    entry with a warning.
-
-``Bilibili/``, ``YouTube/``, ``Vimeo/``
-    One entry per ``<id>/<作者>_<YYYY-MM-DD>_<短标题>/summary.md``. Transcripts,
-    ``.seg/**`` and 要点速览 files are not catalog records.
-
-``SelfHosted/<id>/``
-    One entry per document bundle. The catalog record is the
-    ``<source>-glance.md`` file at the bundle root; other files under
-    ``assets/`` are attachments. A bundle without a glance stays searchable
-    with metadata derived from archived filenames and a warning.
+Bundle directory layouts and short ``entry_id`` templates come from
+:mod:`annex_library.spec` (``config.json`` or ``DEFAULT_CONFIG``). Only bundles
+with ``metadata.json`` are indexed (whitelist model; attachment-only bundles
+and stray files are never synthesized into fake catalog entries from filenames).
 """
 
 from __future__ import annotations
 
-import datetime as _dt
 import hashlib
+import json
 import os
 import re
 import stat
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
-
-import yaml
+from typing import TYPE_CHECKING, Sequence
 
 from .normalize import date_to_iso, normalize_doi, normalize_tag, normalize_text, parse_iso_date
+
+if TYPE_CHECKING:
+    from .spec import CatalogSpec
+
+CONFIG_NAME = "config.json"
+METADATA_NAME = "metadata.json"
+SUMMARY_NAME = "summary.md"
 
 DOI_BUNDLE_PREFIX = "DOI-"
 ISBN_BUNDLE_PREFIX = "ISBN-"
 MISC_ID_RE = re.compile(r"^\d{8}T\d{6}\.\d{6}Z$")
-MISC_LEGACY_DATE_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_")
 
 VIDEO_COLLECTIONS = ("Bilibili", "YouTube", "Vimeo")
 COLLECTIONS = ("DOI", "ISBN", "Misc", *VIDEO_COLLECTIONS, "SelfHosted")
 
 NOTE_SUFFIX = "-notes.md"
+
+COLLECTION_KINDS = {
+    "DOI": "paper",
+    "ISBN": "book",
+    "Misc": "misc-note",
+    "SelfHosted": "document",
+    **{platform: "video-summary" for platform in VIDEO_COLLECTIONS},
+}
 
 ATTACHMENT_ROLE_BY_SUFFIX = {
     ".pdf": "document",
@@ -119,7 +109,7 @@ class Attachment:
 
 @dataclass
 class Entry:
-    """One catalog record or attachment-only bundle."""
+    """One catalog record anchored at ``<bundle>/metadata.json``."""
 
     entry_id: str
     collection: str
@@ -226,43 +216,63 @@ def tracked_blobs(root: Path) -> dict[str, str]:
     return result
 
 
-def catalog_scope(path: str) -> str | None:
+def bundle_depth_for(collection: str, spec: CatalogSpec | None = None) -> int | None:
+    """Return the expected segment count under ``<Collection>/`` for one bundle."""
+    if spec is not None:
+        col = spec.collection(collection)
+        if col is not None:
+            return col.bundle_depth
+    if collection in VIDEO_COLLECTIONS:
+        return 2
+    if collection in COLLECTIONS:
+        return 1
+    return None
+
+
+def catalog_scope(path: str, spec: CatalogSpec | None = None) -> str | None:
     parts = path.split("/")
     collection = parts[0]
     if collection == "DOI" and path.endswith(NOTE_SUFFIX):
         return None
-    if collection in VIDEO_COLLECTIONS and len(parts) >= 4:
-        return "/".join(parts[:3])
-    if collection in {"DOI", "ISBN", "Misc", "SelfHosted"} and len(parts) >= 2:
-        return "/".join(parts[:2])
+    depth = bundle_depth_for(collection, spec)
+    if depth is None:
+        return None
+    if len(parts) >= 1 + depth:
+        return "/".join(parts[: 1 + depth])
     return None
 
 
-def catalog_snapshot(root: Path) -> tuple[dict[str, str], dict[str, tuple]]:
+def catalog_snapshot(root: Path, spec: CatalogSpec | None = None) -> tuple[dict[str, str], dict[str, tuple]]:
     """Identify index and worktree changes without reading attachment contents."""
+    if spec is None:
+        from .spec import SpecError, load_spec
+
+        try:
+            spec = load_spec(root)
+        except SpecError:
+            spec = None
+
     files = tracked_blobs(root)
     untracked = run_git(root, "ls-files", "--others", "--exclude-standard", "-z")
     for raw in untracked.split(b"\0"):
         path = raw.decode("utf-8", "surrogateescape")
-        parts = path.split("/")
-        if not catalog_scope(path):
+        if not path:
             continue
-        if (parts[0] == "Misc" and len(parts) in (2, 3) and path.endswith(".md")) or (
-            len(parts) == 4 and (
-                (parts[0] == "DOI" and is_glance_name(parts[-1]))
-                or (parts[0] in VIDEO_COLLECTIONS and parts[-1] == "summary.md")
-            )
-        ) or (
-            len(parts) == 3
-            and parts[0] in {"ISBN", "SelfHosted"}
-            and is_glance_name(parts[-1])
-        ):
+        if path == CONFIG_NAME:
+            files.setdefault(path, "")
+            continue
+        scope = catalog_scope(path, spec)
+        if not scope:
+            continue
+        parts = path.split("/")
+        depth = bundle_depth_for(parts[0], spec)
+        if depth is not None and len(parts) == 2 + depth and parts[-1] in {METADATA_NAME, SUMMARY_NAME}:
             files.setdefault(path, "")
 
-    live = {}
-    signatures = {}
+    live: dict[str, str] = {}
+    signatures: dict[str, tuple] = {}
     for path, oid in files.items():
-        if not catalog_scope(path):
+        if path != CONFIG_NAME and not catalog_scope(path, spec):
             continue
         full_path = root / path
         try:
@@ -272,17 +282,18 @@ def catalog_snapshot(root: Path) -> tuple[dict[str, str], dict[str, tuple]]:
         live[path] = oid
         target_present = full_path.exists() if stat.S_ISLNK(info.st_mode) else True
         signatures[path] = (
-            oid, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, target_present
+            oid,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+            target_present,
         )
     return live, signatures
 
 
 def annex_state(root: Path) -> tuple[set[str], set[str]]:
-    """Return ``(present, absent)`` annex-tracked paths via git-annex itself.
-
-    This is the build-time oracle (~0.5 s on the production checkout). Restart
-    refreshes use :func:`probe_local_present` instead.
-    """
+    """Return ``(present, absent)`` annex-tracked paths via git-annex itself."""
     present = set(
         run_git(root, "annex", "find", "--in=here", check=False)
         .decode("utf-8", "surrogateescape")
@@ -303,13 +314,16 @@ def annex_present_paths(root: Path, paths: Sequence[str]) -> set[str]:
     payload = b"\0".join(os.fsencode(path) for path in paths) + b"\0"
     result = subprocess.run(
         ["git", "annex", "find", "--batch", "-z", "--in=here", "--format=present\\n"],
-        cwd=root, input=payload, capture_output=True, check=True,
+        cwd=root,
+        input=payload,
+        capture_output=True,
+        check=True,
     )
     return {path for path, line in zip(paths, result.stdout.splitlines(), strict=True) if line == b"present"}
 
 
 def annex_tracked_paths(root: Path, paths: Sequence[str]) -> set[str]:
-    """Return the subset of ``paths`` that git-annex tracks (42 ms for 3959)."""
+    """Return the subset of ``paths`` that git-annex tracks."""
     if not paths:
         return set()
     payload = b"\0".join(path.encode("utf-8", "surrogateescape") for path in paths) + b"\0"
@@ -327,25 +341,14 @@ def annex_tracked_paths(root: Path, paths: Sequence[str]) -> set[str]:
 
 
 def probe_local_present(full_path: Path) -> bool:
-    """Filesystem probe for git-annex local content.
-
-    Handles both working-tree layouts seen in practice:
-
-    * unlocked adjusted branch: present content is a regular file; absent
-      content is a ~100 byte pointer file beginning ``/annex/objects/``;
-    * locked branch: present content is a symlink into ``.git/annex/objects``
-      and a dropped file leaves a dangling symlink.
-
-    The probe agreed exactly with ``git annex find --in=here`` across the 2692
-    annex-tracked production paths (3812 present / 148 absent, zero mismatch).
-    """
+    """Filesystem probe for git-annex local content."""
     try:
         if full_path.is_symlink():
             return full_path.exists()
-        stat = full_path.stat()
+        info = full_path.stat()
     except OSError:
         return False
-    if stat.st_size < 4096:
+    if info.st_size < 4096:
         try:
             with full_path.open("rb") as handle:
                 head = handle.read(32)
@@ -365,188 +368,34 @@ def blob_sha_of_file(path: Path) -> str:
 
 
 # --------------------------------------------------------------------------- #
-# Frontmatter and text helpers
+# Scalar helpers
 # --------------------------------------------------------------------------- #
-
-_FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---[ \t]*\r?\n?", re.S)
-_HEADING_RE = re.compile(r"^#{1,2}\s+(.+)$", re.M)
-_AUTHORS_LINE_RE = re.compile(r"^\*\*Authors?[:：]?\*\*\s*[:：]?\s*(.+)$", re.M)
-
-
-def split_frontmatter(text: str) -> tuple[dict | None, str, str | None]:
-    """Return ``(frontmatter mapping or None, body, error message or None)``."""
-    if not text.startswith("---"):
-        return None, text, None
-    match = _FRONTMATTER_RE.match(text)
-    if not match:
-        return None, text, "unterminated frontmatter block"
-    try:
-        loaded = yaml.safe_load(match.group(1))
-    except (yaml.YAMLError, ValueError, RecursionError) as exc:
-        return None, text[match.end():], f"unparseable YAML: {_one_line(exc)}"
-    if loaded is None:
-        return {}, text[match.end():], None
-    if not isinstance(loaded, dict):
-        return None, text[match.end():], "frontmatter is not a mapping"
-    return loaded, text[match.end():], None
-
-
-def _one_line(exc: Exception) -> str:
-    return " ".join(str(exc).split())[:180]
 
 
 def as_list(value: object) -> list[str]:
-    """Coerce a frontmatter value into a list of non-empty strings."""
+    """Coerce a metadata value into a list of non-empty strings."""
     if value is None:
         return []
     if isinstance(value, str):
         text = value.strip()
-        if not text:
-            return []
-        if text.startswith("["):
-            try:
-                loaded = yaml.safe_load(text)
-            except yaml.YAMLError:
-                loaded = None
-            if isinstance(loaded, list):
-                return [str(item).strip() for item in loaded if str(item).strip()]
-        if ";" in text:
-            return [part.strip() for part in text.split(";") if part.strip()]
-        return [text]
+        return [text] if text else []
     if isinstance(value, (list, tuple)):
         return [str(item).strip() for item in value if str(item).strip()]
     return [str(value).strip()]
 
 
 def as_str(value: object) -> str:
-    if value is None:
+    if value is None or isinstance(value, (bool, list, dict)):
         return ""
-    if isinstance(value, (_dt.date, _dt.datetime)):
-        return value.isoformat()
     return str(value).strip()
 
 
-_CITATION_PREFIX_RE = re.compile(r"^(?:\*\*|__)(.+?)(?:\*\*|__)")
-_CITATION_CUT_RE = re.compile(r"[*(\[]|\s+DOI[\s:]|\s+PMID[\s:]|\s+https?://", re.I)
-_NAME_TOKEN_RE = re.compile(r"^[A-Z][\w\u00C0-\u024F'’.\-]{0,24}$")
-_INITIAL_RE = re.compile(r"^[A-Z]\.?(?:[A-Z]\.?)?$")
-_NAME_PARTICLES = {"de", "del", "der", "van", "von", "da", "di", "la", "le", "dos", "du"}
-
-
-def _parse_author_list(text: str) -> list[str]:
-    """Parse ``Surname I, Surname II.`` into names, or return ``[]`` if unsure."""
-    text = re.sub(r"[*_`]", "", text).strip().rstrip(".;")
-    candidates = [part.strip() for part in re.split(r",|\band\b|&|;", text) if part.strip()]
-    names: list[str] = []
-    for candidate in candidates:
-        if candidate.lower() in {"et al", "et al.", "..."}:
-            continue
-        cleaned = candidate.rstrip(".")
-        tokens = cleaned.split()
-        if not 2 <= len(tokens) <= 5:
-            return []
-        if not _INITIAL_RE.match(tokens[-1]):
-            return []
-        for token in tokens[:-1]:
-            if not _NAME_TOKEN_RE.match(token) and token.lower() not in _NAME_PARTICLES:
-                return []
-        names.append(cleaned)
-    return names
-
-
-def extract_body_authors(body: str) -> list[str]:
-    """Read the author line of a glance.
-
-    Three shapes occur in the archive, all handled here:
-
-    * a labelled line, ``**Authors:** Lorenzo Travaglini, Nga T. Lam``;
-    * a bold citation opener, ``**Popp D, Iwasa M, Narita A** (Biopolymers. 2009)``;
-    * a bare citation opener, ``Kollipara L, Zahedi RP. *Protein carbamylation*``.
-    """
-    labelled = _AUTHORS_LINE_RE.search(body)
-    if labelled:
-        text = re.sub(r"[*_`]", "", labelled.group(1))
-        return [part.strip().rstrip(".") for part in re.split(r",|\band\b|&|;", text) if part.strip()]
-
-    for line in body.splitlines()[:12]:
-        stripped = line.strip()
-        if not stripped or stripped.startswith(("#", "|", ">")):
-            continue
-        bold = _CITATION_PREFIX_RE.match(stripped)
-        chunk = bold.group(1) if bold else stripped
-        cut = _CITATION_CUT_RE.search(chunk)
-        if cut:
-            chunk = chunk[: cut.start()]
-        names = _parse_author_list(chunk)
-        if names:
-            return names
-        if bold:
-            continue
-    return []
-
-
-def extract_heading(body: str) -> str:
-    for match in _HEADING_RE.finditer(body):
-        title = re.sub(r"[#*_`]", "", match.group(1)).strip()
-        if title:
-            return title
-    return ""
-
-
-_DOC_SUFFIXES = (".pdf", ".epub", ".azw3", ".docx", ".pptx", ".txt", ".mp4", ".mp3", ".m4a")
-
-
-def strip_document_suffix(name: str) -> str:
-    base = name.rsplit("/", 1)[-1]
-    lowered = base.lower()
-    for suffix in _DOC_SUFFIXES:
-        if lowered.endswith(suffix):
-            return base[: -len(suffix)]
-    return base
-
-
-def title_from_filename(name: str) -> str:
-    """Derive a readable title from an archived filename.
-
-    Handles the two library-wide shapes:
-
-    * ``[Methods in Enzymology (456)] Allison, Scheffler. (2009). Mitochondrial Function Part A.pdf``
-    * ``Small - 2024 - Travaglini - Fabrication of ... Nanowires.pdf``
-    """
-    stem = strip_document_suffix(name)
-    stem = stem.replace("%E2%80%90", "‐").replace("%20", " ")
-    stem = re.sub(r"^\[[^\]]*\]\s*", "", stem)
-    parts = [part.strip() for part in stem.split(" - ")]
-    if len(parts) >= 4 and re.fullmatch(r"(19|20)\d{2}", parts[1]):
-        stem = " - ".join(parts[3:])
-    # a publication year is metadata, not part of the title
-    stem = re.sub(r"\s*\((?:19|20)\d{2}\)\s*\.?\s*", " ", stem)
-    stem = re.sub(r"[_\uFFFD]", " ", stem)
-    return re.sub(r"\s+", " ", stem).strip(" .-–_")
-
-
-def authors_from_filename(name: str) -> list[str]:
-    """Best-effort author list from an archived filename's leading segment."""
-    stem = re.sub(r"^\[[^\]]*\]\s*", "", strip_document_suffix(name))
-    match = re.match(r"([^()]{2,90}?)\s*(?:\.\s*\(|,\s*\(|\(|\.\s)", stem)
-    if not match:
-        return []
-    text = match.group(1).strip().strip(".,")
-    if not text or len(text.split()) > 14:
-        return []
-    return [part.strip() for part in re.split(r",|\band\b|&", text) if part.strip()]
-
-
-def is_glance_name(name: str) -> bool:
-    return name.endswith("-glance.md")
-
-
 def doi_from_bundle(bundle: str) -> str:
-    return bundle[len(DOI_BUNDLE_PREFIX):] if bundle.startswith(DOI_BUNDLE_PREFIX) else bundle
+    return bundle[len(DOI_BUNDLE_PREFIX) :] if bundle.startswith(DOI_BUNDLE_PREFIX) else bundle
 
 
 def isbn_from_bundle(bundle: str) -> str:
-    return bundle[len(ISBN_BUNDLE_PREFIX):] if bundle.startswith(ISBN_BUNDLE_PREFIX) else bundle
+    return bundle[len(ISBN_BUNDLE_PREFIX) :] if bundle.startswith(ISBN_BUNDLE_PREFIX) else bundle
 
 
 def attachment_role(name: str) -> str:
@@ -567,11 +416,7 @@ class ScanResult:
 
 
 class Scanner:
-    """Turn one Library checkout into catalog entries.
-
-    ``annex_present`` / ``annex_absent`` come from :func:`annex_state` at build
-    time; when omitted, attachment availability is probed from the worktree.
-    """
+    """Turn one Library checkout into catalog entries using ``metadata.json``."""
 
     def __init__(
         self,
@@ -580,28 +425,50 @@ class Scanner:
         annex_present: set[str] | None = None,
         annex_absent: set[str] | None = None,
         annex_tracked: set[str] | None = None,
+        spec: CatalogSpec | None = None,
     ) -> None:
         self.root = root
         self.annex_present = annex_present
         self.annex_absent = annex_absent
         self._annex_tracked = annex_tracked
+        self._spec = spec
         self._revision_cache: dict[str, str] = {}
 
-    # -- public -----------------------------------------------------------
+    def _effective_spec(self) -> CatalogSpec:
+        if self._spec is not None:
+            return self._spec
+        from .spec import DEFAULT_CONFIG, SpecError, load_spec, parse_spec
+
+        try:
+            self._spec = load_spec(self.root)
+        except SpecError:
+            self._spec = parse_spec(DEFAULT_CONFIG, source="default")
+        return self._spec
 
     def scan(self, tracked_map: dict[str, str] | None = None) -> ScanResult:
+        spec = self._effective_spec()
         if tracked_map is None:
-            tracked_map, _ = catalog_snapshot(self.root)
+            tracked_map, _ = catalog_snapshot(self.root, spec=spec)
         tracked = sorted(tracked_map)
         if self._annex_tracked is None:
             self._annex_tracked = annex_tracked_paths(self.root, tracked)
+
         entries: list[Entry] = []
         diagnostics: list[dict] = []
-        entries.extend(self._scan_doi(tracked, tracked_map, diagnostics))
-        entries.extend(self._scan_misc(tracked, tracked_map, diagnostics))
-        entries.extend(self._scan_videos(tracked, tracked_map, diagnostics))
-        entries.extend(self._scan_isbn(tracked, tracked_map, diagnostics))
-        entries.extend(self._scan_selfhosted(tracked, tracked_map, diagnostics))
+        seen_ids: set[str] = set()
+
+        for collection in COLLECTIONS:
+            col_entries, col_diags = self._scan_collection(collection, tracked, tracked_map, spec)
+            for entry in col_entries:
+                if entry.entry_id in seen_ids:
+                    entry.warnings.append(
+                        f"duplicate entry_id {entry.entry_id!r}; disambiguated in index"
+                    )
+                    entry.entry_id = f"{entry.entry_id}#{entry.bundle}"
+                seen_ids.add(entry.entry_id)
+                entries.append(entry)
+            diagnostics.extend(col_diags)
+
         return ScanResult(
             entries=entries,
             diagnostics=diagnostics,
@@ -609,605 +476,218 @@ class Scanner:
             tracked_count=len(tracked),
         )
 
-    # -- DOI --------------------------------------------------------------
-
-    def _scan_doi(
-        self, tracked: Sequence[str], tracked_map: dict[str, str], diagnostics: list[dict]
-    ) -> list[Entry]:
-        bundles: dict[str, list[str]] = {}
-        for path in tracked:
-            parts = path.split("/")
-            if len(parts) > 1 and parts[0] == "DOI":
-                bundles.setdefault(parts[1], []).append(path)
-        entries: list[Entry] = []
-        for bundle in sorted(bundles):
-            files = bundles[bundle]
-            bundle_rel = f"DOI/{bundle}"
-            glances = [p for p in files if p.count("/") == 3 and is_glance_name(p.rsplit("/", 1)[-1])]
-            attachments = self._attachments(files, record=glances[0] if len(glances) == 1 else None)
-            if glances:
-                for glance in sorted(glances):
-                    entries.append(self._doi_entry(bundle, glance, tracked_map, attachments))
-                if len(glances) > 1:
-                    diagnostics.append(
-                        {
-                            "path": bundle_rel,
-                            "severity": "warning",
-                            "message": f"{len(glances)} glances in one bundle; "
-                                       "each is indexed as its own version",
-                        }
-                    )
-                continue
-            derived = self._derived_entry(
-                collection="DOI",
-                bundle=bundle_rel,
-                files=files,
-                tracked_map=tracked_map,
-                attachments=attachments,
-                extra={"slug_doi": doi_from_bundle(bundle).replace("_", "/"), "record_kind": "attachment-only"},
-                warning="no glance: metadata derived from archived filename",
-            )
-            if derived is not None:
-                entries.append(derived)
-        return entries
-
-    def _doi_entry(
-        self,
-        bundle: str,
-        glance: str,
-        tracked_map: dict[str, str],
-        attachments: list[Attachment],
-    ) -> Entry:
-        text, read_error = self._read(glance)
-        front, body, fm_error = split_frontmatter(text)
-        warnings = [message for message in (read_error, fm_error) if message]
-        fm = front or {}
-        doi = as_str(fm.get("doi")) or as_str(fm.get("DOI"))
-        fm_title = as_str(fm.get("title"))
-        heading = extract_heading(body)
-        if fm_title:
-            title, title_source = fm_title, "frontmatter"
-        elif heading:
-            title, title_source = heading, "heading"
-        else:
-            title, title_source = self._attachment_title(attachments, bundle), "attachment-filename"
-        authors = as_list(fm.get("authors")) or extract_body_authors(body)
-        if not authors:
-            authors = authors_from_filename(self._primary_document(attachments) or "")
-        captured = as_str(fm.get("captured"))
-        captured_date = date_to_iso(parse_iso_date(fm.get("captured")))
-        if not captured_date:
-            warnings.append("no parsable captured date; date-range filters skip this entry")
-        published_raw = fm.get("published")
-        published_date = date_to_iso(parse_iso_date(published_raw))
-        published = published_date or (as_str(published_raw) or None)
-        identifiers = {
-            key: as_str(fm.get(key))
-            for key in ("pmid", "pmcid", "doi_reported", "arxiv_id")
-            if as_str(fm.get(key))
-        }
-        return Entry(
-            entry_id=glance,
-            collection="DOI",
-            kind="glance",
-            bundle=f"DOI/{bundle}",
-            record_path=glance,
-            revision=self._record_revision(glance, tracked_map),
-            revision_kind="record",
-            title=title,
-            title_source=title_source,
-            doi=doi,
-            work_id=as_str(fm.get("work_id")),
-            version_type=as_str(fm.get("version_type")) or as_str(fm.get("version")),
-            journal=as_str(fm.get("journal")),
-            published=published,
-            captured=captured or None,
-            captured_date=captured_date,
-            tags=as_list(fm.get("tags")),
-            authors=authors,
-            identifiers=identifiers,
-            extra={
-                "slug_doi": doi_from_bundle(bundle).replace("_", "/"),
-                "record_kind": "glance",
-                "type": as_str(fm.get("type")),
-                "reading_level": as_str(fm.get("reading_level")),
-                "source": as_str(fm.get("source")),
-                "url": as_str(fm.get("url")),
-                "stage": as_str(fm.get("stage")),
-                "glance_dir": glance.rsplit("/", 1)[0],
-            },
-            attachments=list(attachments),
-            warnings=warnings,
-        )
-
-    # -- Misc -------------------------------------------------------------
-
-    def _scan_misc(
-        self, tracked: Sequence[str], tracked_map: dict[str, str], diagnostics: list[dict]
-    ) -> list[Entry]:
-        bundles: dict[str, list[str]] = {}
-        flat: list[str] = []
-        for path in tracked:
-            parts = path.split("/")
-            if len(parts) < 2 or parts[0] != "Misc":
-                continue
-            if len(parts) == 2 and path.endswith(".md"):
-                flat.append(path)
-            else:
-                bundles.setdefault(parts[1], []).append(path)
-        entries: list[Entry] = []
-        by_id: dict[str, list[Entry]] = {}
-        for bundle in sorted(bundles):
-            files = bundles[bundle]
-            records = [p for p in files if p.count("/") == 2 and p.endswith(".md")]
-            if not MISC_ID_RE.match(bundle):
-                diagnostics.append(
-                    {
-                        "path": f"Misc/{bundle}",
-                        "severity": "warning",
-                        "message": "Misc bundle directory is not a UTC timestamp id",
-                    }
-                )
-            if not records:
-                diagnostics.append(
-                    {
-                        "path": f"Misc/{bundle}",
-                        "severity": "info",
-                        "message": "Misc bundle has no markdown record",
-                    }
-                )
-                continue
-            if len(records) > 1:
-                diagnostics.append(
-                    {
-                        "path": f"Misc/{bundle}",
-                        "severity": "warning",
-                        "message": f"{len(records)} markdown files in one Misc bundle",
-                    }
-                )
-            for record in sorted(records):
-                entry = self._misc_entry(bundle, record, tracked_map, files)
-                entries.append(entry)
-                by_id.setdefault(entry.extra.get("misc_id", ""), []).append(entry)
-        for path in flat:
-            entry = self._flat_misc_entry(path, tracked_map)
-            entries.append(entry)
-            by_id.setdefault(entry.extra.get("misc_id", ""), []).append(entry)
-        for misc_id, group in by_id.items():
-            if misc_id and len(group) > 1:
-                for entry in group:
-                    entry.warnings.append(
-                        f"ambiguous identifier {misc_id}: {len(group)} catalog records share it"
-                    )
-                diagnostics.append(
-                    {
-                        "path": group[0].record_path,
-                        "severity": "warning",
-                        "message": f"ambiguous Misc id shared by {len(group)} records: "
-                                   + ", ".join(filter(None, (g.record_path for g in group))),
-                    }
-                )
-        return entries
-
-    def _misc_entry(
-        self, bundle: str, record: str, tracked_map: dict[str, str], files: list[str]
-    ) -> Entry:
-        text, read_error = self._read(record)
-        front, body, fm_error = split_frontmatter(text)
-        warnings = [message for message in (read_error, fm_error) if message]
-        fm = front or {}
-        misc_id = as_str(fm.get("id")) or (bundle if MISC_ID_RE.match(bundle) else "")
-        fm_title = as_str(fm.get("title"))
-        heading = extract_heading(body)
-        if fm_title:
-            title, title_source = fm_title, "frontmatter"
-        elif heading:
-            title, title_source = heading, "heading"
-        else:
-            title, title_source = title_from_filename(record), "filename"
-        captured_date = date_to_iso(parse_iso_date(fm.get("captured")))
-        if not captured_date and MISC_ID_RE.match(bundle):
-            captured_date = date_to_iso(_date_from_misc_id(bundle))
-        published_raw = fm.get("published")
-        published = date_to_iso(parse_iso_date(published_raw)) or (as_str(published_raw) or None)
-        attachments = self._attachments(files, record=record)
-        return Entry(
-            entry_id=record,
-            collection="Misc",
-            kind="misc-note" if MISC_ID_RE.match(bundle) else "misc-legacy",
-            bundle=f"Misc/{bundle}",
-            record_path=record,
-            revision=self._record_revision(record, tracked_map),
-            revision_kind="record",
-            title=title,
-            title_source=title_source,
-            doi=as_str(fm.get("doi")),
-            work_id=as_str(fm.get("work_id")),
-            version_type=as_str(fm.get("version_type")),
-            published=published,
-            captured=as_str(fm.get("captured")) or None,
-            captured_date=captured_date,
-            tags=as_list(fm.get("tags")),
-            authors=as_list(fm.get("authors")) or extract_body_authors(body),
-            identifiers={"id": misc_id} if misc_id else {},
-            extra={
-                "misc_id": misc_id,
-                "source": as_str(fm.get("source")),
-                "url": as_str(fm.get("url")),
-                "legacy_path": as_str(fm.get("legacy_path")),
-                "stage": as_str(fm.get("stage")),
-            },
-            attachments=attachments,
-            warnings=warnings,
-        )
-
-    def _flat_misc_entry(self, record: str, tracked_map: dict[str, str]) -> Entry:
-        text, read_error = self._read(record)
-        front, body, fm_error = split_frontmatter(text)
-        warnings = [message for message in (read_error, fm_error) if message]
-        warnings.append("legacy Misc note: flat file outside a timestamp bundle")
-        fm = front or {}
-        fm_title = as_str(fm.get("title"))
-        heading = extract_heading(body)
-        if fm_title:
-            title, title_source = fm_title, "frontmatter"
-        elif heading:
-            title, title_source = heading, "heading"
-        else:
-            title, title_source = title_from_filename(record), "filename"
-        captured_date = date_to_iso(parse_iso_date(fm.get("captured")))
-        if not captured_date:
-            match = MISC_LEGACY_DATE_RE.match(record.rsplit("/", 1)[-1])
-            if match:
-                captured_date = match.group(1)
-        published_raw = fm.get("published")
-        return Entry(
-            entry_id=record,
-            collection="Misc",
-            kind="misc-legacy",
-            bundle=record,
-            record_path=record,
-            revision=self._record_revision(record, tracked_map),
-            revision_kind="record",
-            title=title,
-            title_source=title_source,
-            doi=as_str(fm.get("doi")),
-            work_id=as_str(fm.get("work_id")),
-            version_type=as_str(fm.get("version_type")),
-            published=date_to_iso(parse_iso_date(published_raw)) or (as_str(published_raw) or None),
-            captured=as_str(fm.get("captured")) or None,
-            captured_date=captured_date,
-            tags=as_list(fm.get("tags")),
-            authors=as_list(fm.get("authors")) or extract_body_authors(body),
-            identifiers={"id": as_str(fm.get("id"))} if as_str(fm.get("id")) else {},
-            extra={
-                "misc_id": as_str(fm.get("id")),
-                "source": as_str(fm.get("source")),
-                "url": as_str(fm.get("url")),
-                "legacy_path": as_str(fm.get("legacy_path")),
-            },
-            attachments=[],
-            warnings=warnings,
-        )
-
-    # -- video platforms --------------------------------------------------
-
-    def _scan_videos(
-        self, tracked: Sequence[str], tracked_map: dict[str, str], diagnostics: list[dict]
-    ) -> list[Entry]:
-        entries: list[Entry] = []
-        for collection in VIDEO_COLLECTIONS:
-            bundle_map: dict[str, list[str]] = {}
-            for path in tracked:
-                parts = path.split("/")
-                if len(parts) >= 4 and parts[0] == collection:
-                    bundle_map.setdefault("/".join(parts[:3]), []).append(path)
-            for bundle, files in sorted(bundle_map.items()):
-                summaries = [p for p in files if p == f"{bundle}/summary.md"]
-                if not summaries:
-                    diagnostics.append(
-                        {
-                            "path": bundle,
-                            "severity": "info",
-                            "message": "video bundle without summary.md is not a catalog entry",
-                        }
-                    )
-                    continue
-                entries.append(self._video_entry(collection, bundle, summaries[0], tracked_map, files))
-        return entries
-
-    def _video_entry(
-        self,
-        collection: str,
-        bundle: str,
-        record: str,
-        tracked_map: dict[str, str],
-        files: list[str],
-    ) -> Entry:
-        text, read_error = self._read(record)
-        front, body, fm_error = split_frontmatter(text)
-        warnings = [message for message in (read_error, fm_error) if message]
-        fm = front or {}
-        parts = bundle.split("/")
-        video_id = parts[1] if len(parts) > 1 else ""
-        fm_title = as_str(fm.get("title"))
-        heading = extract_heading(body)
-        if fm_title:
-            title, title_source = fm_title, "frontmatter"
-        elif heading:
-            title, title_source = heading, "heading"
-        else:
-            title, title_source = title_from_filename(parts[-1]), "bundle-name"
-        captured_date = date_to_iso(parse_iso_date(fm.get("captured")))
-        published_raw = fm.get("published")
-        return Entry(
-            entry_id=record,
-            collection=collection,
-            kind="video-summary",
-            bundle=bundle,
-            record_path=record,
-            revision=self._record_revision(record, tracked_map),
-            revision_kind="record",
-            title=title,
-            title_source=title_source,
-            doi=as_str(fm.get("doi")),
-            work_id=as_str(fm.get("work_id")),
-            version_type=as_str(fm.get("version_type")),
-            published=date_to_iso(parse_iso_date(published_raw)) or (as_str(published_raw) or None),
-            captured=as_str(fm.get("captured")) or None,
-            captured_date=captured_date,
-            tags=as_list(fm.get("tags")),
-            authors=as_list(fm.get("authors")) or extract_body_authors(body),
-            identifiers={"video_id": video_id} if video_id else {},
-            extra={
-                "platform": collection,
-                "source": as_str(fm.get("source")),
-                "url": as_str(fm.get("url")),
-                "stage": as_str(fm.get("stage")),
-                "bundle_name": parts[-1],
-            },
-            attachments=self._attachments(files, record=record),
-            warnings=warnings,
-        )
-
-    # -- ISBN --------------------------------------------------------------
-
-    def _scan_isbn(
-        self, tracked: Sequence[str], tracked_map: dict[str, str], diagnostics: list[dict]
-    ) -> list[Entry]:
-        return self._scan_bundles(
-            "ISBN", tracked, tracked_map, diagnostics,
-            kind="book",
-            warning="no glance: book metadata derived from archived filenames",
-            empty_message="book bundle without a document attachment",
-        )
-
-    # -- SelfHosted -------------------------------------------------------
-
-    def _scan_selfhosted(
-        self, tracked: Sequence[str], tracked_map: dict[str, str], diagnostics: list[dict]
-    ) -> list[Entry]:
-        return self._scan_bundles(
-            "SelfHosted", tracked, tracked_map, diagnostics,
-            kind="document",
-            warning="no glance: document metadata derived from archived filenames",
-            empty_message="document bundle without an attachment",
-        )
-
-    def _scan_bundles(
+    def _scan_collection(
         self,
         collection: str,
         tracked: Sequence[str],
         tracked_map: dict[str, str],
-        diagnostics: list[dict],
-        *,
-        kind: str,
-        warning: str,
-        empty_message: str,
-    ) -> list[Entry]:
-        """Scan ``<Collection>/<bundle>/`` glance records with legacy fallback.
-
-        A bundle whose only records are legacy attachments keeps deriving
-        metadata from archived filenames (warning). Markdown beside a glance
-        stays an attachment: a distillation document is evidence about the
-        bundle, never its record.
-        """
+        spec: CatalogSpec,
+    ) -> tuple[list[Entry], list[dict]]:
+        depth = bundle_depth_for(collection, spec) or 1
         bundles: dict[str, list[str]] = {}
+        shallow_paths: list[str] = []
+
         for path in tracked:
             parts = path.split("/")
-            if len(parts) > 1 and parts[0] == collection:
-                bundles.setdefault(parts[1], []).append(path)
+            if parts[0] != collection:
+                continue
+            if collection == "DOI" and path.endswith(NOTE_SUFFIX):
+                continue
+            if len(parts) < 2 + depth:
+                shallow_paths.append(path)
+                continue
+            bundle = "/".join(parts[: 1 + depth])
+            bundles.setdefault(bundle, []).append(path)
+
         entries: list[Entry] = []
+        diagnostics: list[dict] = []
+
+        for path in shallow_paths:
+            diagnostics.append(
+                {
+                    "path": path,
+                    "severity": "error",
+                    "message": (
+                        f"Path is outside any {collection} bundle "
+                        f"(expected {depth + 1} directory levels before files)"
+                    ),
+                }
+            )
+
         for bundle in sorted(bundles):
             files = bundles[bundle]
-            glances = [p for p in files if p.count("/") == 2 and is_glance_name(p.rsplit("/", 1)[-1])]
-            if glances:
-                legacy = self._attachments(files, exclude=set(glances))
-                for glance in sorted(glances):
-                    entry = self._glance_entry(
-                        collection=collection,
-                        bundle=bundle,
-                        record=glance,
-                        tracked_map=tracked_map,
-                        attachments=legacy,
-                        kind=kind,
-                        extra={"glance_count": len(glances)},
-                    )
-                    if len(glances) > 1:
-                        entry.warnings.append(
-                            f"{len(glances)} glances in one bundle; each is indexed as its own entry"
-                        )
-                    entries.append(entry)
-                if len(glances) > 1:
-                    diagnostics.append(
-                        {
-                            "path": f"{collection}/{bundle}",
-                            "severity": "warning",
-                            "message": f"{len(glances)} glances in one bundle; each is indexed as its own entry",
-                        }
-                    )
-                continue
-            entry = self._derived_entry(
-                collection=collection,
-                bundle=f"{collection}/{bundle}",
-                files=files,
-                tracked_map=tracked_map,
-                attachments=self._attachments(files),
-                extra={"isbn": isbn_from_bundle(bundle)} if collection == "ISBN" else {},
-                warning=warning,
-            )
-            if entry is None:
+            meta_path = f"{bundle}/{METADATA_NAME}"
+            summary_path = f"{bundle}/{SUMMARY_NAME}"
+            has_meta = meta_path in tracked_map
+            has_summary = summary_path in tracked_map
+
+            if not has_meta and not has_summary:
                 diagnostics.append(
-                    {"path": f"{collection}/{bundle}", "severity": "info", "message": empty_message}
+                    {
+                        "path": bundle,
+                        "severity": "error",
+                        "message": f"Bundle is missing {METADATA_NAME} and {SUMMARY_NAME}",
+                    }
                 )
                 continue
-            entries.append(entry)
-        return entries
+            if not has_meta:
+                diagnostics.append(
+                    {
+                        "path": bundle,
+                        "severity": "error",
+                        "message": f"Bundle has {SUMMARY_NAME} without {METADATA_NAME}",
+                    }
+                )
+                continue
+            if not has_summary:
+                diagnostics.append(
+                    {
+                        "path": bundle,
+                        "severity": "error",
+                        "message": f"Bundle is missing {SUMMARY_NAME}",
+                    }
+                )
 
-    def _glance_entry(
+            entry, parse_diag = self._build_entry(
+                collection=collection,
+                bundle=bundle,
+                meta_path=meta_path,
+                summary_path=summary_path if has_summary else None,
+                files=files,
+                tracked_map=tracked_map,
+                spec=spec,
+            )
+            if parse_diag is not None:
+                diagnostics.append(parse_diag)
+            if entry is not None:
+                if not has_summary:
+                    entry.warnings.append(f"missing {SUMMARY_NAME}")
+                entries.append(entry)
+
+        return entries, diagnostics
+
+    def _build_entry(
         self,
         *,
         collection: str,
         bundle: str,
-        record: str,
-        tracked_map: dict[str, str],
-        attachments: list[Attachment],
-        kind: str,
-        extra: dict,
-    ) -> Entry:
-        """Build an entry from a bundle's ``<source>-glance.md`` record."""
-        text, read_error = self._read(record)
-        front, body, fm_error = split_frontmatter(text)
-        warnings = [message for message in (read_error, fm_error) if message]
-        fm = front or {}
-        fm_title = as_str(fm.get("title"))
-        heading = extract_heading(body)
-        if fm_title:
-            title, title_source = fm_title, "frontmatter"
-        elif heading:
-            title, title_source = heading, "heading"
-        else:
-            title, title_source = self._attachment_title(attachments, bundle), "attachment-filename"
-        authors = as_list(fm.get("authors")) or extract_body_authors(body)
-        if not authors:
-            authors = authors_from_filename(self._primary_document(attachments) or "")
-        captured_date = date_to_iso(parse_iso_date(fm.get("captured")))
-        if not captured_date:
-            warnings.append("no parsable captured date; date-range filters skip this entry")
-        published_raw = fm.get("published")
-        identifiers = {"isbn": isbn_from_bundle(bundle)} if collection == "ISBN" else {}
-        if collection == "SelfHosted":
-            identifiers["id"] = bundle
-        for key in ("isbn", "doi", "pmid", "arxiv_id", "video_id"):
-            value = as_str(fm.get(key))
-            if value:
-                identifiers[key] = value
-        return Entry(
-            entry_id=record,
-            collection=collection,
-            kind=kind,
-            bundle=f"{collection}/{bundle}",
-            record_path=record,
-            revision=self._record_revision(record, tracked_map),
-            revision_kind="record",
-            title=title,
-            title_source=title_source,
-            doi=as_str(fm.get("doi")),
-            work_id=as_str(fm.get("work_id")),
-            version_type=as_str(fm.get("version_type")),
-            journal=as_str(fm.get("publisher")),
-            published=date_to_iso(parse_iso_date(published_raw)) or (as_str(published_raw) or None),
-            captured=as_str(fm.get("captured")) or None,
-            captured_date=captured_date,
-            tags=as_list(fm.get("tags")),
-            authors=authors,
-            identifiers=identifiers,
-            extra={
-                "record_kind": "glance",
-                **extra,
-                "source": as_str(fm.get("source")),
-                "url": as_str(fm.get("url")),
-                "stage": as_str(fm.get("stage")),
-                "publisher": as_str(fm.get("publisher")),
-                "edition": as_str(fm.get("edition")),
-                "language": as_str(fm.get("language")),
-            },
-            attachments=list(attachments),
-            warnings=warnings,
-        )
-
-    # -- helpers ----------------------------------------------------------
-
-    def _derived_entry(
-        self,
-        *,
-        collection: str,
-        bundle: str,
+        meta_path: str,
+        summary_path: str | None,
         files: Sequence[str],
         tracked_map: dict[str, str],
-        attachments: list[Attachment],
-        extra: dict,
-        warning: str | None,
-    ) -> Entry | None:
-        """Build an attachment-only entry from archived filenames."""
-        documents = [a for a in attachments if a.role == "document"] or list(attachments)
-        if not documents:
-            return None
-        primary = documents[0]
-        warnings = [warning] if warning else []
-        identifiers: dict = {}
-        if collection == "ISBN":
-            # A legacy book bundle has no glance, so its directory name is the
-            # only identifier it carries; index it or the isbn criterion can
-            # never find the books that were archived before glances existed.
-            # ``bundle`` arrives either as ``ISBN/<name>`` or as the bare name.
-            identifiers["isbn"] = isbn_from_bundle(bundle.rsplit("/", 1)[-1])
-        return Entry(
-            entry_id=bundle,
-            collection=collection,
-            kind={"DOI": "paper-archive", "ISBN": "book", "SelfHosted": "document"}.get(
-                collection, "attachment"
+        spec: CatalogSpec,
+    ) -> tuple[Entry | None, dict | None]:
+        raw_text, read_error = self._read(meta_path)
+        if read_error:
+            return None, {"path": meta_path, "severity": "error", "message": read_error}
+        try:
+            loaded = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            return (
+                None,
+                {
+                    "path": meta_path,
+                    "severity": "error",
+                    "message": f"invalid JSON in {METADATA_NAME}: {exc.msg}",
+                },
+            )
+        if not isinstance(loaded, dict):
+            return (
+                None,
+                {
+                    "path": meta_path,
+                    "severity": "error",
+                    "message": f"{METADATA_NAME} must be a JSON object",
+                },
+            )
+
+        col_spec = spec.collection(collection)
+        short_id = ""
+        if col_spec is not None:
+            try:
+                short_id = col_spec.render_entry_id(loaded)
+            except ValueError:
+                short_id = ""
+        if not short_id:
+            short_id = bundle.split("/")[1] if "/" in bundle else bundle
+
+        warnings: list[str] = []
+        title = as_str(loaded.get("title")) or short_id
+        title_source = "metadata" if as_str(loaded.get("title")) else "entry_id"
+
+        captured = as_str(loaded.get("captured")) or None
+        captured_date = date_to_iso(parse_iso_date(loaded.get("captured")))
+        if not captured_date:
+            warnings.append("no parsable captured date; date-range filters skip this entry")
+
+        published = as_str(loaded.get("published")) or None
+        identifiers: dict[str, str] = {}
+        for key in ("doi", "isbn", "id", "video_id", "pmid", "pmcid", "arxiv_id"):
+            val = as_str(loaded.get(key))
+            if val:
+                identifiers[key] = val
+
+        extra: dict[str, object] = {
+            "metadata_path": meta_path,
+            "source": as_str(loaded.get("source")),
+            "url": as_str(loaded.get("url")),
+            "stage": as_str(loaded.get("stage")),
+        }
+        for opt_key in ("publisher", "edition", "language", "legacy_path", "type", "reading_level"):
+            val = as_str(loaded.get(opt_key))
+            if val:
+                extra[opt_key] = val
+        if collection in VIDEO_COLLECTIONS:
+            extra["platform"] = collection
+            extra["bundle_name"] = bundle.rsplit("/", 1)[-1]
+        if isinstance(loaded.get("sources"), dict) and loaded["sources"]:
+            extra["sources"] = sorted(str(k) for k in loaded["sources"])
+
+        exclude = {meta_path}
+        if summary_path is not None:
+            exclude.add(summary_path)
+
+        return (
+            Entry(
+                entry_id=short_id,
+                collection=collection,
+                kind=COLLECTION_KINDS.get(collection, "record"),
+                bundle=bundle,
+                record_path=summary_path,
+                revision=self._record_revision(meta_path, tracked_map),
+                revision_kind="metadata",
+                title=title,
+                title_source=title_source,
+                doi=as_str(loaded.get("doi")),
+                work_id=as_str(loaded.get("work_id")),
+                version_type=as_str(loaded.get("version_type")),
+                journal=as_str(loaded.get("journal")) or as_str(loaded.get("publisher")),
+                published=published,
+                captured=captured,
+                captured_date=captured_date,
+                tags=as_list(loaded.get("tags")),
+                authors=as_list(loaded.get("authors")),
+                identifiers=identifiers,
+                extra=extra,
+                attachments=self._attachments(files, exclude=exclude),
+                warnings=warnings,
             ),
-            bundle=bundle,
-            record_path=None,
-            revision=tracked_map.get(primary.path, ""),
-            revision_kind="attachment",
-            title=title_from_filename(primary.path),
-            title_source="attachment-filename",
-            authors=authors_from_filename(primary.path),
-            identifiers=identifiers,
-            extra=extra,
-            attachments=list(attachments),
-            warnings=warnings,
+            None,
         )
-
-    def _primary_document(self, attachments: Sequence[Attachment]) -> str:
-        for attachment in attachments:
-            if attachment.role == "document":
-                return attachment.path
-        return ""
-
-    def _attachment_title(self, attachments: Sequence[Attachment], bundle: str) -> str:
-        document = self._primary_document(attachments)
-        return title_from_filename(document) if document else bundle
 
     def _read(self, rel_path: str) -> tuple[str, str | None]:
         path = self.root / rel_path
         try:
             if not path.resolve().is_relative_to(self.root.resolve()) or not stat.S_ISREG(path.lstat().st_mode):
-                return "", "cannot read record: expected a regular file within the Library"
+                return "", "cannot read file: expected a regular file within the Library"
             return path.read_text(encoding="utf-8"), None
         except UnicodeError:
-            return "", "cannot read record: invalid UTF-8"
+            return "", "cannot read file: invalid UTF-8"
         except (OSError, RuntimeError) as exc:
-            return "", f"cannot read record: {exc}"
+            return "", f"cannot read file: {exc}"
 
     def _record_revision(self, rel_path: str, tracked_map: dict[str, str]) -> str:
-        """Content revision of a record: the worktree blob SHA.
-
-        Equal to the committed blob when the file is clean, so an edit can state
-        a precondition that detects external modification as well as commits.
-        """
+        """Content revision of ``metadata.json``: the worktree Git blob SHA."""
         cached = self._revision_cache.get(rel_path)
         if cached is not None:
             return cached
@@ -1225,18 +705,11 @@ class Scanner:
         self,
         files: Sequence[str],
         *,
-        record: str | None = None,
         exclude: set[str] | None = None,
     ) -> list[Attachment]:
-        """List every tracked file as an attachment except catalog records.
-
-        ``record`` names the bundle's own record (skip it); ``exclude`` drops a
-        whole set of records. Markdown stays an attachment everywhere else: a
-        distillation document is evidence about a bundle, not its record.
-        """
         result: list[Attachment] = []
         for path in files:
-            if path == record or (exclude and path in exclude):
+            if exclude and path in exclude:
                 continue
             name = path.rsplit("/", 1)[-1]
             role = attachment_role(name)
@@ -1266,10 +739,3 @@ class Scanner:
         if self.annex_present is not None and rel_path in self.annex_present:
             return True
         return probe_local_present(self.root / rel_path)
-
-
-def _date_from_misc_id(misc_id: str) -> _dt.date | None:
-    try:
-        return _dt.datetime.strptime(misc_id[:15], "%Y%m%dT%H%M%S").date()
-    except ValueError:
-        return None

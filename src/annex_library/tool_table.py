@@ -4,16 +4,6 @@ The table is the single source of truth for each tool's name, title,
 description, parameters and implementation. ``server.py`` registers the MCP
 tools from it, and the ``annex-lib`` CLI builds its argparse subcommands from
 it, so the two surfaces cannot drift apart.
-
-Parameter ``description`` values are CLI help text only. They are deliberately
-not put into the MCP input schema: the published schema must stay exactly as it
-was before the table existed (a pydantic model generated from the parameter
-signature carries names, types and defaults but no per-parameter descriptions).
-
-``schema_name`` is the legacy Python function name of a tool. Pydantic derives
-the ``<name>Arguments`` title inside the MCP input schema from the callable's
-``__name__``, so the table keeps the original names to keep ``tools/list``
-byte-compatible.
 """
 
 from __future__ import annotations
@@ -29,6 +19,7 @@ from .tools import (
     ToolError,
     annex_lib_check,
     annex_lib_edit,
+    annex_lib_extract_metadata,
     annex_lib_locate_attachments,
     annex_lib_save,
     annex_lib_search,
@@ -107,9 +98,9 @@ TOOLS: tuple[ToolSpec, ...] = (
             "inclusive captured date range, exact tags combined with AND, collection "
             "or free text. ISBN matching is hyphen- and space-insensitive, and free text also "
             "matches stored identifier values such as ISBN. Returns works grouped by work_id with "
-            "the directly matched version, each version's archive locator (relative glance path), "
-            "content revision, and tracked attachments. Set include_local_status=true to add "
-            "batched git-annex local content availability for the returned page."
+            "the directly matched entry_id, each version's archive locator (summary.md and "
+            "metadata.json paths), metadata revision, and tracked attachments. Set "
+            "include_local_status=true to add batched git-annex local content availability."
         ),
         schema_name="search_tool",
         params=(
@@ -164,14 +155,14 @@ TOOLS: tuple[ToolSpec, ...] = (
         name="annex-lib-attachments",
         title="Locate archived attachments for one record",
         description=(
-            "Return the tracked attachments of one bundle by record path (or entry id), "
-            "with per-file role and, when refresh_local=true, a fresh filesystem probe "
+            "Return the tracked attachments of one bundle by record path, bundle path, or short "
+            "entry_id, with per-file role and, when refresh_local=true, a fresh filesystem probe "
             "of git-annex local content so placeholders are reported as missing."
         ),
         schema_name="attachments_tool",
         params=(
-            Param("path", "string", description="Record path (relative glance path).", nullable=True),
-            Param("entry_id", "string", description="Index entry id.", nullable=True),
+            Param("path", "string", description="Record path, bundle path, or short entry_id.", nullable=True),
+            Param("entry_id", "string", description="Short entry_id.", nullable=True),
             Param(
                 "refresh_local",
                 "boolean",
@@ -184,7 +175,7 @@ TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="annex-lib-check",
         title="Check archive structure",
-        description="Read-only structural validation of one path or the whole checkout.",
+        description="Read-only structural validation of one path or the whole checkout against config.json.",
         schema_name="check_tool",
         params=(
             Param(
@@ -200,25 +191,14 @@ TOOLS: tuple[ToolSpec, ...] = (
         name="annex-lib-save",
         title="Archive a prepared entry in any catalog collection",
         description=(
-            "Archive one prepared record in any catalog collection. metadata.collection selects "
-            "DOI, ISBN, Misc, Bilibili, YouTube, Vimeo or SelfHosted: it is required for the video "
-            "collections and SelfHosted, and may be omitted for DOI (inferred from doi), ISBN "
-            "(from isbn) or Misc (from body). Pass SelfHosted explicitly: its metadata carries no "
-            "identifier, so a SelfHosted save without collection is archived as a Misc note. "
-            "metadata.body is always required and must be "
-            "nonempty Markdown; never pass id, because the service allocates Misc and SelfHosted "
-            "timestamp ids. The record layout follows the collection: DOI/DOI-<doi with / as _>/"
-            "<journal>-<author>-<date>-<title>/<source>-glance.md, ISBN/ISBN-<isbn>/<source>-"
-            "glance.md (an existing canonical ISBN-<isbn> directory with the same digits is reused), "
-            "SelfHosted/<UTC timestamp>/<source>-glance.md, Misc/<UTC timestamp>/<title>.md, and "
-            "<Platform>/<video_id>/<author>_<YYYY-MM-DD>_<short title>/summary.md. ISBN also needs "
-            "isbn and authors (url may be empty); videos need video_id without path separators or "
-            "whitespace, authors and a published date containing YYYY-MM-DD; SelfHosted accepts "
-            "optional authors. staged_files are absolute paths: Markdown (.md) is committed as an "
-            "ordinary Git file and everything else goes to git-annex, with an existing path "
-            "reused only when its content is byte-identical. A save with nothing new returns "
-            "unchanged; reuse request_id to make retries replay-safe, because a repeated request "
-            "returns the original commit with replayed: true."
+            "Archive one entry as metadata.json + summary.md in any configured catalog collection. "
+            "metadata.collection selects DOI, ISBN, Misc, Bilibili, YouTube, Vimeo or SelfHosted "
+            "(inferred from doi, isbn, staged PDF, or body when omitted; required for videos). "
+            "metadata.body is optional (defaults to empty summary.md); never pass id for Misc or "
+            "SelfHosted. When staged_files includes a PDF with incomplete bibliography fields, local "
+            "extraction runs automatically and falls back to online Crossref/OpenLibrary lookup "
+            "unless local=true (--local). staged_files are absolute paths: .md files are committed "
+            "as Git objects and everything else goes through git-annex."
         ),
         schema_name="save_tool",
         params=(
@@ -236,17 +216,23 @@ TOOLS: tuple[ToolSpec, ...] = (
                 description="Idempotency key for replay-safe retries.",
                 nullable=True,
             ),
+            Param(
+                "local",
+                "boolean",
+                default=False,
+                description="Force offline PDF metadata extraction without online Crossref/OpenLibrary lookup.",
+            ),
         ),
         handler=annex_lib_save,
     ),
     ToolSpec(
         name="annex-lib-edit",
         title="Patch one catalog record",
-        description="Patch one catalog YAML record using a search result's path and revision.",
+        description="Patch metadata.json of one catalog record by path or short entry_id using a search result's revision.",
         schema_name="edit_tool",
         params=(
-            Param("path", "string", required=True, description="Record path from a search result."),
-            Param("revision", "string", required=True, description="Content revision from a search result."),
+            Param("path", "string", required=True, description="Record path, bundle path, or short entry_id."),
+            Param("revision", "string", required=True, description="Content revision of metadata.json from search."),
             Param("field_updates", "object", required=True, description="Field updates as a JSON object."),
             Param(
                 "request_id",
@@ -257,6 +243,29 @@ TOOLS: tuple[ToolSpec, ...] = (
         ),
         handler=annex_lib_edit,
     ),
+    ToolSpec(
+        name="annex-lib-extract-metadata",
+        title="Extract PDF metadata and optionally enrich online",
+        description=(
+            "Inspect a local PDF (absolute path or Library-relative path/bundle) and extract "
+            "catalog metadata. When bibliography fields are missing and local=false (--local is "
+            "not passed), automatically queries Crossref or OpenLibrary by DOI/ISBN."
+        ),
+        schema_name="extract_metadata_tool",
+        params=(
+            Param("path", "string", required=True, description="Absolute PDF path or Library-relative bundle/PDF path."),
+            Param("collection", "string", description="Target collection hint (DOI, ISBN, SelfHosted).", nullable=True),
+            Param("doi", "string", description="Known DOI hint for Crossref lookup.", nullable=True),
+            Param("isbn", "string", description="Known ISBN hint for OpenLibrary lookup.", nullable=True),
+            Param(
+                "local",
+                "boolean",
+                default=False,
+                description="Force offline extraction only; disable Crossref/OpenLibrary network lookup.",
+            ),
+        ),
+        handler=annex_lib_extract_metadata,
+    ),
 )
 
 TOOL_BY_NAME: dict[str, ToolSpec] = {spec.name: spec for spec in TOOLS}
@@ -264,12 +273,7 @@ TOOL_BY_COMMAND: dict[str, ToolSpec] = {spec.command: spec for spec in TOOLS}
 
 
 def make_tool_callable(spec: ToolSpec, manager: IndexManager) -> Callable[..., dict]:
-    """Return the MCP-facing callable for one table entry.
-
-    The callable carries a synthesized signature so the published input schema
-    is identical to the one the previous hand-written function produced, and it
-    converts ``ToolError`` into the established ``{"error": ...}`` payload.
-    """
+    """Return the MCP-facing callable for one table entry."""
 
     def call(**kwargs: Any) -> dict:
         try:
@@ -320,13 +324,7 @@ def build_cli_parser(
     common: argparse.ArgumentParser | None = None,
     parser_class: type[argparse.ArgumentParser] = argparse.ArgumentParser,
 ) -> argparse.ArgumentParser:
-    """Build the CLI parser: one subcommand per tool, one flag per parameter.
-
-    ``common`` is an optional parent parser whose flags (``--library`` and
-    ``--index`` for the real CLI) are accepted both before and after the
-    subcommand. ``parser_class`` lets the caller substitute a parser that
-    reports usage errors as JSON.
-    """
+    """Build the CLI parser: one subcommand per tool, one flag per parameter."""
     parents = [common] if common is not None else []
     parser = parser_class(
         prog=prog,

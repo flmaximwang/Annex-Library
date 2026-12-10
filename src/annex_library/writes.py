@@ -17,17 +17,16 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
-import yaml
-
 from .catalog import (
     COLLECTIONS,
+    METADATA_NAME as METADATA_FILE,
+    SUMMARY_NAME as RECORD_FILE,
     VIDEO_COLLECTIONS,
     Scanner,
     catalog_scope,
-    catalog_snapshot,
-    is_glance_name,
-    split_frontmatter,
 )
+from .index import lookup_by_path
+from .metadata_extract import extract_metadata
 from .normalize import normalize_doi, parse_iso_date
 from .refresh import IndexManager
 from .spec import CatalogSpec, SpecError, load_spec
@@ -231,9 +230,8 @@ def _slug(value: str, default: str) -> str:
     return "-".join(words)[:60].rstrip("-") or default
 
 
-def render_record(fields: dict, body: str) -> bytes:
-    frontmatter = yaml.safe_dump(fields, allow_unicode=True, sort_keys=False)
-    return f"---\n{frontmatter}---\n{body}".encode()
+def render_metadata(fields: dict) -> bytes:
+    return (json.dumps(fields, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
 
 
 def _existing_attachment_matches(root: Path, path: str, staged: Path) -> bool:
@@ -247,60 +245,60 @@ def _existing_attachment_matches(root: Path, path: str, staged: Path) -> bool:
     return original.is_file() and not original.is_symlink() and _digest(original) == _digest(staged)
 
 
-def save_record(manager: IndexManager, metadata: dict, staged_files: list[str] | None, request_id: str | None) -> dict:
+def _merge_extracted(fields: dict, extracted: dict) -> None:
+    for key, value in extracted.get("fields", {}).items():
+        if key not in fields and value is not None:
+            fields[key] = value
+    new_sources = extracted.get("sources")
+    if isinstance(new_sources, dict) and new_sources:
+        existing = fields.get("sources")
+        merged = dict(existing) if isinstance(existing, dict) else {}
+        for source_name, payload in new_sources.items():
+            merged.setdefault(source_name, payload)
+        fields["sources"] = merged
+
+
+def save_record(
+    manager: IndexManager,
+    metadata: dict,
+    staged_files: list[str] | None,
+    request_id: str | None,
+    *,
+    local: bool = False,
+) -> dict:
+    if not isinstance(metadata, dict):
+        raise WriteError("invalid_argument", "metadata must be a JSON object")
+    if not isinstance(local, bool):
+        raise WriteError("invalid_argument", "local must be a boolean")
+
     fields = dict(metadata)
     collection = fields.pop("collection", None)
-    body = fields.pop("body", None)
-    if collection is None:
-        if "doi" in fields:
-            collection = "DOI"
-        elif "isbn" in fields:
-            collection = "ISBN"
-        elif "video_id" in fields:
-            raise WriteError(
-                "invalid_argument",
-                "metadata.collection is required for the video collections",
-            )
-        elif isinstance(body, str):
-            collection = "Misc"
-        else:
-            raise WriteError("invalid_argument", "metadata.collection is required for this save")
-    if not isinstance(collection, str) or collection not in COLLECTIONS:
+    raw_body = fields.pop("body", None)
+    if raw_body is None:
+        body = ""
+    elif not isinstance(raw_body, str):
+        raise WriteError("invalid_argument", "metadata.body must be a Markdown string")
+    else:
+        body = raw_body if (not raw_body or raw_body.endswith("\n")) else raw_body + "\n"
+
+    if "id" in fields:
+        raise WriteError("invalid_argument", "The service allocates Misc and SelfHosted IDs")
+    if collection is None and "video_id" in fields:
+        raise WriteError(
+            "invalid_argument",
+            "metadata.collection is required for the video collections",
+        )
+    if collection is not None and (not isinstance(collection, str) or collection not in COLLECTIONS):
         raise WriteError("invalid_argument", f"Save supports the collections: {', '.join(COLLECTIONS)}")
-    if not isinstance(body, str) or not body.strip():
-        raise WriteError("invalid_argument", "metadata.body must be a nonempty Markdown string")
+
     try:
         spec = load_spec(manager.index.library_root)
     except SpecError as exc:
         raise WriteError("invalid_config", str(exc)) from exc
-    if not spec.enabled(collection):
-        raise WriteError(
-            "collection_disabled",
-            f"Collection {collection} is not enabled by config.toml",
-            collection=collection,
-        )
-    if "id" in fields:
-        raise WriteError("invalid_argument", "The service allocates Misc and SelfHosted IDs")
-    body = body if body.endswith("\n") else body + "\n"
-    fields.setdefault("stage", "library")
-    if collection == "DOI":
-        doi = fields.get("doi")
-        normalized = normalize_doi(doi) if isinstance(doi, str) else ""
-        if not DOI.fullmatch(normalized) or "\\" in normalized or "\x00" in normalized:
-            raise WriteError("invalid_argument", "metadata.doi must be a valid archive DOI")
-        fields["doi"] = normalized
-    elif collection == "ISBN":
-        isbn = canonical_isbn(fields.get("isbn"))
-        if isbn is None:
-            raise WriteError("invalid_argument", "metadata.isbn must be a valid ISBN-10 or ISBN-13")
-        fields["isbn"] = isbn
-    elif collection in VIDEO_COLLECTIONS:
-        video_id = fields.get("video_id")
-        if not isinstance(video_id, str) or not _valid_video_id(video_id):
-            raise WriteError("invalid_argument", "metadata.video_id must be a platform identifier without separators")
 
     with tempfile.TemporaryDirectory(prefix="annex-library-stage-") as temp:
-        staged = {}
+        staged: dict[str, Path] = {}
+        first_pdf: Path | None = None
         for raw in staged_files or []:
             source = Path(raw)
             if not source.is_absolute() or not source.is_file():
@@ -315,12 +313,91 @@ def save_record(manager: IndexManager, metadata: dict, staged_files: list[str] |
             except OSError as exc:
                 raise WriteError("invalid_argument", f"Cannot read staged attachment: {raw}") from exc
             staged[source.name] = copy
+            if first_pdf is None and source.suffix.casefold() == ".pdf":
+                first_pdf = copy
+
+        # Determine collection when omitted.
+        pre_extracted: dict | None = None
+        if collection is None:
+            if "doi" in fields:
+                collection = "DOI"
+            elif "isbn" in fields:
+                collection = "ISBN"
+            elif first_pdf is not None:
+                pre_extracted = extract_metadata(
+                    collection=None,
+                    pdf_path=first_pdf,
+                    metadata=fields,
+                    local_only=local,
+                    spec=spec,
+                )
+                inferred = pre_extracted["collection"]
+                if inferred in {"DOI", "ISBN"}:
+                    collection = inferred
+                elif raw_body is not None:
+                    collection = "Misc"
+                else:
+                    collection = "SelfHosted"
+            elif raw_body is not None:
+                collection = "Misc"
+            else:
+                raise WriteError("invalid_argument", "metadata.collection is required for this save")
+
+        if not spec.enabled(collection):
+            raise WriteError(
+                "collection_disabled",
+                f"Collection {collection} is not enabled by config.json",
+                collection=collection,
+            )
+
+        # Extract / enrich missing metadata from staged PDF and/or online lookup.
+        if pre_extracted is not None and pre_extracted["collection"] == collection:
+            _merge_extracted(fields, pre_extracted)
+        elif first_pdf is not None or collection in {"DOI", "ISBN"}:
+            if collection in {"DOI", "ISBN", "SelfHosted"}:
+                extracted = extract_metadata(
+                    collection=collection,
+                    pdf_path=first_pdf,
+                    metadata=fields,
+                    local_only=local,
+                    spec=spec,
+                )
+                _merge_extracted(fields, extracted)
+
+        fields.setdefault("stage", "library")
+        fields.setdefault("captured", datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+        fields.setdefault("tags", [])
+
+        if collection == "DOI":
+            doi = fields.get("doi")
+            normalized = normalize_doi(doi) if isinstance(doi, str) else ""
+            if not DOI.fullmatch(normalized) or "\\" in normalized or "\x00" in normalized:
+                raise WriteError("invalid_argument", "metadata.doi must be a valid archive DOI")
+            fields["doi"] = normalized
+        elif collection == "ISBN":
+            isbn = canonical_isbn(fields.get("isbn"))
+            if isbn is None:
+                raise WriteError("invalid_argument", "metadata.isbn must be a valid ISBN-10 or ISBN-13")
+            fields["isbn"] = isbn
+        elif collection in VIDEO_COLLECTIONS:
+            video_id = fields.get("video_id")
+            if not isinstance(video_id, str) or not _valid_video_id(video_id):
+                raise WriteError("invalid_argument", "metadata.video_id must be a platform identifier without separators")
+
         encoded_payload = {
-            "collection": collection, "fields": fields, "body": body,
+            "collection": collection,
+            "fields": fields,
+            "body": body,
+            "local": local,
             "attachments": {name: _digest(path) for name, path in staged.items()},
         }
-        return execute_write(manager, "save", request_id, encoded_payload,
-                             lambda root: _prepare_save(root, collection, fields, body, staged, spec=spec))
+        return execute_write(
+            manager,
+            "save",
+            request_id,
+            encoded_payload,
+            lambda root: _prepare_save(root, collection, fields, body, staged, spec=spec),
+        )
 
 
 def _valid_video_id(value: str) -> bool:
@@ -332,43 +409,71 @@ def _valid_video_id(value: str) -> bool:
     )
 
 
-def _record_plan(root: Path, plan: WritePlan, record: str, fields: dict, body: str) -> None:
-    """Add the record when absent, or reuse an equivalent one."""
-    dest = _ensure_safe(root, record)
-    if not (dest.exists() or dest.is_symlink()):
-        plan.records[record] = render_record(fields, body)
-        return
-    _clean_path(root, record)
-    if not dest.is_file() or dest.is_symlink():
-        raise WriteError("conflict", f"Expected Markdown at {record}")
-    current_fields, current_body, error = split_frontmatter(dest.read_text())
-    if error or current_fields is None or current_body != body:
-        # YAML date scalars may deserialize as date objects in existing records.
-        equivalent = current_fields is not None and all(
-            str(current_fields.get(key)) == str(value) if key in {"published", "captured"} else current_fields.get(key) == value
-            for key, value in fields.items()
-        )
-        if error or not equivalent or current_body != body:
-            raise WriteError("conflict", "A different record already exists at this archive path", record_path=record)
+def _json_equal(a: object, b: object) -> bool:
+    return a == b
+
+
+def _record_pair_plan(
+    root: Path,
+    plan: WritePlan,
+    meta_path: str,
+    record_path: str,
+    fields: dict,
+    body: str,
+) -> None:
+    """Add metadata.json + summary.md when absent, or reuse exact equivalents."""
+    meta_dest = _ensure_safe(root, meta_path)
+    if not (meta_dest.exists() or meta_dest.is_symlink()):
+        plan.records[meta_path] = render_metadata(fields)
+    else:
+        _clean_path(root, meta_path)
+        if not meta_dest.is_file() or meta_dest.is_symlink():
+            raise WriteError("conflict", f"Expected JSON at {meta_path}")
+        try:
+            current_fields = json.loads(meta_dest.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise WriteError("conflict", f"Invalid existing metadata at {meta_path}") from exc
+        if not isinstance(current_fields, dict) or not _json_equal(current_fields, fields):
+            raise WriteError(
+                "conflict",
+                "A different record already exists at this archive path",
+                record_path=record_path,
+                metadata_path=meta_path,
+            )
+
+    summary_dest = _ensure_safe(root, record_path)
+    if not (summary_dest.exists() or summary_dest.is_symlink()):
+        plan.records[record_path] = body.encode("utf-8")
+    else:
+        _clean_path(root, record_path)
+        if not summary_dest.is_file() or summary_dest.is_symlink():
+            raise WriteError("conflict", f"Expected Markdown at {record_path}")
+        try:
+            current_body = summary_dest.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise WriteError("conflict", f"Cannot read {record_path}") from exc
+        if current_body != body:
+            raise WriteError(
+                "conflict",
+                "A different summary.md already exists at this archive path",
+                record_path=record_path,
+            )
 
 
 def _plan_attachments(
-    root: Path, plan: WritePlan, prefix: str, staged: dict[str, Path], *, record: str
+    root: Path,
+    plan: WritePlan,
+    prefix: str,
+    staged: dict[str, Path],
+    *,
+    meta_path: str,
+    record: str,
 ) -> None:
     """Plan staged files: markdown as Git text, everything else as annex content."""
-    record_dir = PurePosixPath(record).parent.as_posix()
     for name, source in staged.items():
         path = f"{prefix}/{name}"
-        if path == record:
+        if path in {record, meta_path}:
             raise WriteError("conflict", "An attachment name collides with the record", path=path)
-        if is_glance_name(name) and PurePosixPath(path).parent.as_posix() == record_dir:
-            # A glance beside the record would be indexed as a second record for
-            # this bundle, so the catalog would report a collision on every check.
-            raise WriteError(
-                "conflict",
-                "An attachment cannot be named like a catalog record",
-                path=path,
-            )
         dest = _ensure_safe(root, path)
         if dest.exists() or dest.is_symlink():
             _clean_path(root, path)
@@ -390,62 +495,65 @@ def _prepare_save(
     spec: CatalogSpec,
 ) -> WritePlan:
     fields = dict(fields)
-    title = _slug(fields.get("title") if isinstance(fields.get("title"), str) else "", "Untitled")
-    if collection == "Misc":
-        misc_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-        fields["id"] = misc_id
-        bundle = f"Misc/{misc_id}"
+    col_spec = spec.collection(collection)
+    title_slug = _slug(fields.get("title") if isinstance(fields.get("title"), str) else "", "Untitled")
+
+    if collection in {"Misc", "SelfHosted"}:
+        allocated_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+        fields["id"] = allocated_id
+        rel_bundle = col_spec.render_bundle(fields, wildcard=title_slug)
+        bundle = f"{collection}/{rel_bundle}"
+        _ensure_safe(root, bundle)
         if (root / bundle).exists():
             raise WriteError("conflict", "Allocated timestamp is already in use. Retry the request.")
-        record = f"{bundle}/{title}.md"
-        asset_prefix = f"{bundle}/assets"
     elif collection == "ISBN":
         bundle = _isbn_bundle(root, fields["isbn"])
-        record = f"{bundle}/{_slug(str(fields.get('source', '')), 'source').lower()}-glance.md"
-        asset_prefix = bundle
-    elif collection == "SelfHosted":
-        bundle_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-        fields["id"] = bundle_id
-        bundle = f"SelfHosted/{bundle_id}"
-        if (root / bundle).exists():
-            raise WriteError("conflict", "Allocated timestamp is already in use. Retry the request.")
-        record = f"{bundle}/{_slug(str(fields.get('source', '')), 'source').lower()}-glance.md"
-        asset_prefix = f"{bundle}/assets"
-    elif collection in VIDEO_COLLECTIONS:
-        bundle = _video_bundle(root, collection, fields)
-        record = f"{bundle}/summary.md"
-        asset_prefix = f"{bundle}/assets"
-    else:
-        oid = fields["doi"].replace("/", "_")
-        oid = oid.replace("10.48550_arxiv.", "10.48550_arXiv.", 1)
+        existing_isbn = bundle.removeprefix("ISBN/ISBN-")
+        if existing_isbn != fields["isbn"] and isbn_digits(existing_isbn) == isbn_digits(fields["isbn"]):
+            fields["isbn"] = existing_isbn
+    elif collection == "DOI":
+        rel_bundle = col_spec.render_bundle(fields, wildcard=title_slug)
         paper_root = root / "DOI"
         _ensure_safe(root, "DOI/placeholder")
-        candidates = [p.name for p in paper_root.iterdir() if p.name.casefold() == f"doi-{oid.casefold()}"] if paper_root.is_dir() else []
+        candidates = (
+            [p.name for p in paper_root.iterdir() if p.is_dir() and p.name.casefold() == rel_bundle.casefold()]
+            if paper_root.is_dir()
+            else []
+        )
         if len(candidates) > 1:
             raise WriteError("conflict", "Multiple archive directories have this DOI")
-        bundle = f"DOI/{candidates[0] if candidates else 'DOI-' + oid}"
-        files, _ = catalog_snapshot(root)
-        glances = [path for path in files if path.startswith(bundle + "/") and path.count("/") == 3 and is_glance_name(Path(path).name)]
-        if len(glances) > 1:
-            raise WriteError("conflict", "Multiple glances already exist for this DOI")
-        authors = fields.get("authors")
-        author = authors[0].split()[-1] if isinstance(authors, list) and authors and isinstance(authors[0], str) and authors[0].split() else "Author"
-        published = str(fields.get("published", ""))[:10]
-        date = published if re.fullmatch(r"\d{4}-\d{2}-\d{2}", published) else "unknown-date"
-        journal = _slug(str(fields.get("journal", "")), "Paper")
-        source = _slug(str(fields.get("source", "")), "source").lower()
-        record = glances[0] if glances else f"{bundle}/{journal}-{_slug(author, 'Author')}-{date}-{title}/{source}-glance.md"
-        asset_prefix = bundle
+        if candidates:
+            bundle = f"DOI/{candidates[0]}"
+        else:
+            # Preserve canonical arXiv casing on first creation.
+            if rel_bundle.lower().startswith("doi-10.48550_arxiv."):
+                rel_bundle = "DOI-10.48550_arXiv." + rel_bundle[len("doi-10.48550_arxiv.") :]
+            bundle = f"DOI/{rel_bundle}"
+    else:
+        assert collection in VIDEO_COLLECTIONS
+        bundle = _video_bundle(root, collection, fields, col_spec=col_spec, title_slug=title_slug)
 
-    problems = validate_metadata(record, collection, fields, writing=True, spec=spec)
+    meta_path = f"{bundle}/{METADATA_FILE}"
+    record = f"{bundle}/{RECORD_FILE}"
+    asset_prefix = bundle if collection in {"DOI", "ISBN"} else f"{bundle}/assets"
+
+    problems = validate_metadata(bundle, collection, fields, spec=spec, metadata_path=meta_path)
     if problems:
         raise WriteError("validation_failed", "Record metadata failed validation", diagnostics=problems)
-    locator = {"bundle": bundle, "record_path": record}
+
+    entry_id = col_spec.render_entry_id(fields)
+    locator = {
+        "entry_id": entry_id,
+        "bundle": bundle,
+        "record_path": record,
+        "metadata_path": meta_path,
+    }
     if collection in {"Misc", "SelfHosted"}:
         locator["id"] = fields["id"]
+
     plan = WritePlan(locator)
-    _record_plan(root, plan, record, fields, body)
-    _plan_attachments(root, plan, asset_prefix, staged, record=record)
+    _record_pair_plan(root, plan, meta_path, record, fields, body)
+    _plan_attachments(root, plan, asset_prefix, staged, meta_path=meta_path, record=record)
     return plan
 
 
@@ -480,97 +588,180 @@ def _isbn_bundle(root: Path, isbn: str) -> str:
     return f"ISBN/ISBN-{isbn}"
 
 
-def _video_bundle(root: Path, collection: str, fields: dict) -> str:
-    """Resolve ``<Platform>/<video_id>/<author>_<date>_<title>`` deterministically."""
+def _video_bundle(root: Path, collection: str, fields: dict, *, col_spec, title_slug: str) -> str:
+    """Resolve the video bundle path from ``col_spec.bundle``."""
     video_id = fields["video_id"]
-    authors = fields.get("authors")
-    author = authors[0] if isinstance(authors, list) and authors and isinstance(authors[0], str) else ""
-    author_slug = _slug(author, "Author")
     published = str(fields.get("published", ""))
-    match = re.search(r"\d{4}-\d{2}-\d{2}", published)
-    if match is None or parse_iso_date(match[0]) is None:
-        raise WriteError("invalid_argument", "metadata.published must carry a YYYY-MM-DD publication date")
-    date = match[0]
-    title_slug = _slug(str(fields.get("title", "")), "Untitled")
-    folder = f"{author_slug}_{date}_{title_slug}"
-    bundle = f"{collection}/{video_id}/{folder}"
+    if collection != "Vimeo":
+        match = re.search(r"\d{4}-\d{2}-\d{2}", published)
+        if match is None or parse_iso_date(match[0]) is None:
+            raise WriteError("invalid_argument", "metadata.published must carry a YYYY-MM-DD publication date")
+
+    values = col_spec.template_values(fields)
+    if values is None:
+        problems = validate_metadata(
+            f"{collection}/{video_id}",
+            collection,
+            fields,
+            spec=CatalogSpec(schema=1, formats={}, collections={collection: col_spec}, source="file"),
+            metadata_path=f"{collection}/{video_id}/{METADATA_FILE}",
+        )
+        if problems:
+            raise WriteError("validation_failed", "Record metadata failed validation", diagnostics=problems)
+        raise WriteError("invalid_argument", f"Missing required template metadata for {collection}")
+
+    rel_bundle = col_spec.render_bundle(fields, wildcard=title_slug)
+    bundle = f"{collection}/{rel_bundle}"
     _ensure_safe(root, f"{collection}/{video_id}/placeholder")
-    parent = root / collection / video_id
-    if parent.is_dir():
-        existing = sorted(p.name for p in parent.iterdir() if p.is_dir())
-        if existing and existing != [folder]:
-            raise WriteError(
-                "conflict",
-                f"Video {video_id} is already archived as {existing[0]}",
-                bundle=f"{collection}/{video_id}/{existing[0]}",
-            )
+    if col_spec.bundle_depth == 2:
+        parent = root / collection / video_id
+        folder = rel_bundle.split("/", 1)[1]
+        if parent.is_dir():
+            existing = sorted(p.name for p in parent.iterdir() if p.is_dir())
+            if existing and existing != [folder]:
+                raise WriteError(
+                    "conflict",
+                    f"Video {video_id} is already archived as {existing[0]}",
+                    bundle=f"{collection}/{video_id}/{existing[0]}",
+                )
     return bundle
 
 
+def _resolve_edit_target(
+    manager: IndexManager, path: str, *, spec: CatalogSpec
+) -> tuple[str, str, str, str]:
+    """Resolve a path or short ``entry_id`` to ``(collection, bundle, meta_path, summary_path)``."""
+    cleaned = path.strip().rstrip("/")
+    if not cleaned or "\x00" in cleaned:
+        raise WriteError("invalid_argument", "Expected a Library-relative record path or entry_id")
+    parts = cleaned.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise WriteError("invalid_argument", "Expected a Library-relative record path or entry_id")
+
+    if "/" in cleaned:
+        scope = catalog_scope(cleaned)
+        if not scope:
+            raise WriteError("invalid_argument", "Expected a Library-relative catalog record path")
+        collection = parts[0]
+        if not spec.enabled(collection):
+            raise WriteError(
+                "collection_disabled",
+                f"Collection {collection} is not enabled by config.json",
+                path=cleaned,
+            )
+
+    manager.ensure_fresh()
+    with manager.index.reading():
+        record = lookup_by_path(manager.index, cleaned)
+
+    if record is not None:
+        collection = record["collection"]
+        if not spec.enabled(collection):
+            raise WriteError(
+                "collection_disabled",
+                f"Collection {collection} is not enabled by config.json",
+                path=cleaned,
+            )
+        return (
+            collection,
+            record["bundle"],
+            record["extra"].get("metadata_path") or f"{record['bundle']}/{METADATA_FILE}",
+            record["record_path"],
+        )
+
+    if "/" not in cleaned:
+        raise WriteError("not_found", f"No catalog record for {cleaned!r}", path=cleaned)
+
+    # Path-based fallback when index lookup missed (e.g., deleted or unindexed file).
+    if cleaned.endswith(f"/{METADATA_FILE}") or cleaned.endswith(f"/{RECORD_FILE}"):
+        bundle = PurePosixPath(cleaned).parent.as_posix()
+    else:
+        bundle = cleaned
+    collection = bundle.split("/", 1)[0]
+    return collection, bundle, f"{bundle}/{METADATA_FILE}", f"{bundle}/{RECORD_FILE}"
+
+
 def edit_record(
-    manager: IndexManager, path: str, revision: str, field_updates: dict, request_id: str | None
+    manager: IndexManager,
+    path: str,
+    revision: str,
+    field_updates: dict,
+    request_id: str | None,
 ) -> dict:
-    parts = path.split("/")
-    if any(part in {"", ".", ".."} for part in parts) or "\x00" in path or not catalog_scope(path):
-        raise WriteError("invalid_argument", "Expected a Library-relative catalog record path")
+    if not isinstance(field_updates, dict):
+        raise WriteError("invalid_argument", "field_updates must be a JSON object")
     if not re.fullmatch(r"[0-9a-f]{40}", revision):
         raise WriteError("invalid_argument", "Expected the content revision returned by search")
     immutable = {"doi", "DOI", "id", "pmid", "arxiv_id", "video_id", "isbn"}
     if immutable & field_updates.keys():
         raise WriteError("invalid_argument", "Catalog identifiers are fixed by the archive path")
+
     try:
         spec = load_spec(manager.index.library_root)
     except SpecError as exc:
         raise WriteError("invalid_config", str(exc)) from exc
-    collection = parts[0]
-    if not spec.enabled(collection):
-        raise WriteError(
-            "collection_disabled",
-            f"Collection {collection} is not enabled by config.toml",
-            path=path,
-        )
+
+    collection, bundle, meta_path, summary_path = _resolve_edit_target(manager, path, spec=spec)
     return execute_write(
-        manager, "edit", request_id,
-        {"path": path, "revision": revision, "field_updates": field_updates},
-        lambda root: _prepare_edit(root, path, revision, field_updates, spec=spec),
+        manager,
+        "edit",
+        request_id,
+        {"path": meta_path, "revision": revision, "field_updates": field_updates},
+        lambda root: _prepare_edit(root, collection, bundle, meta_path, summary_path, revision, field_updates, spec=spec),
     )
 
 
 def _prepare_edit(
     root: Path,
-    path: str,
+    collection: str,
+    bundle: str,
+    meta_path: str,
+    summary_path: str,
     revision: str,
     field_updates: dict,
     *,
     spec: CatalogSpec,
 ) -> WritePlan:
-    source = _ensure_safe(root, path)
+    source = _ensure_safe(root, meta_path)
     if source.is_symlink() or not source.is_file():
-        raise WriteError("conflict", "The selected record moved or was removed", path=path)
+        raise WriteError("conflict", "The selected record moved or was removed", path=meta_path)
     data = source.read_bytes()
     current_revision = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
     if revision != current_revision:
-        raise WriteError("conflict", "The record changed since search", path=path, revision=current_revision)
+        raise WriteError("conflict", "The record changed since search", path=meta_path, revision=current_revision)
 
-    files, _ = catalog_snapshot(root)
-    prefix = catalog_scope(path) + "/"
-    scoped = {name: blob for name, blob in files.items() if name == path or name.startswith(prefix)}
-    entry = next((item for item in Scanner(root).scan(scoped).entries if item.record_path == path), None)
+    entries = Scanner(root, spec=spec).scan({
+        meta_path: data,
+        summary_path: (root / summary_path).read_bytes() if (root / summary_path).is_file() else b"",
+    }).entries
+    entry = next(
+        (item for item in entries if (item.extra.get("metadata_path") or f"{item.bundle}/{METADATA_FILE}") == meta_path),
+        None,
+    )
     if entry is None:
-        raise WriteError("invalid_argument", "The selected path is outside the editable catalog", path=path)
-    _clean_path(root, path)
+        raise WriteError("invalid_argument", "The selected path is outside the editable catalog", path=meta_path)
+    _clean_path(root, meta_path)
     try:
-        fields, body, error = split_frontmatter(data.decode())
-    except UnicodeError as exc:
-        raise WriteError("validation_failed", "Record must contain UTF-8 Markdown", path=path) from exc
-    if fields is None or error:
-        raise WriteError("validation_failed", error or "Record has no YAML frontmatter", path=path)
+        fields = json.loads(data.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as exc:
+        raise WriteError("validation_failed", f"Record must contain valid UTF-8 JSON: {exc}", path=meta_path) from exc
+    if not isinstance(fields, dict):
+        raise WriteError("validation_failed", "metadata.json must be a JSON object", path=meta_path)
 
     updated = {**fields, **field_updates}
-    existing = validate_metadata(path, entry.collection, fields, writing=True, spec=spec)
-    problems = [problem for problem in validate_metadata(path, entry.collection, updated, writing=True, spec=spec)
-                if problem not in existing or problem["rule"].rsplit(".", 1)[-1] in field_updates]
+    existing = validate_metadata(bundle, collection, fields, spec=spec, metadata_path=meta_path)
+    problems = [
+        problem
+        for problem in validate_metadata(bundle, collection, updated, spec=spec, metadata_path=meta_path)
+        if problem not in existing or problem["rule"].rsplit(".", 1)[-1] in field_updates
+    ]
     if problems:
         raise WriteError("validation_failed", "Record metadata failed validation", diagnostics=problems)
-    locator = {"bundle": entry.bundle, "record_path": path}
-    return WritePlan(locator, {path: render_record(updated, body)} if updated != fields else {})
+
+    locator = {
+        "entry_id": entry.entry_id,
+        "bundle": bundle,
+        "record_path": summary_path,
+        "metadata_path": meta_path,
+    }
+    return WritePlan(locator, {meta_path: render_metadata(updated)} if updated != fields else {})

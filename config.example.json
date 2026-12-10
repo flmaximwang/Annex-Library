@@ -1,0 +1,188 @@
+{
+  "schema": 1,
+  "format": {
+    "doi": "^10\\.\\d{4,}/[^\\s/]+(?:/[^\\s/]+)*$",
+    "isbn": "^(?:97[89][- ]?)?(?:\\d[- ]?){9}[\\dXx]$",
+    "video_id": "^[^/\\\\\\s]+$",
+    "stage": "^library$",
+    "published": "YYYY-MM-dd",
+    "captured": "YYYY-MM-dd"
+  },
+  "collections": {
+    "DOI": {
+      "bundle": "DOI-{doi}",
+      "entry_id": "DOI-{doi}",
+      "encode": {
+        "doi": [
+          "/",
+          "_"
+        ]
+      },
+      "required": [
+        "doi",
+        "title",
+        "source",
+        "url",
+        "published",
+        "captured",
+        "stage",
+        "tags",
+        "authors",
+        "version_type"
+      ],
+      "format": {
+        "published": [
+          "YYYY-MM-dd",
+          "^\\d{4}-(?:0[1-9]|1[0-2])$",
+          "^\\d{4}$",
+          "^unknown$"
+        ]
+      }
+    },
+    "ISBN": {
+      "bundle": "ISBN-{isbn}",
+      "entry_id": "ISBN-{isbn}",
+      "required": [
+        "isbn",
+        "title",
+        "source",
+        "published",
+        "captured",
+        "stage",
+        "tags",
+        "authors"
+      ],
+      "format": {
+        "published": [
+          "YYYY-MM-dd",
+          "^\\d{4}-(?:0[1-9]|1[0-2])$",
+          "^\\d{4}$",
+          "^unknown$"
+        ]
+      }
+    },
+    "Misc": {
+      "bundle": "{id}",
+      "entry_id": "{id}",
+      "required": [
+        "id",
+        "title",
+        "source",
+        "url",
+        "captured",
+        "stage",
+        "tags"
+      ],
+      "format": {
+        "id": "^\\d{8}T\\d{6}\\.\\d{6}Z$",
+        "published": [
+          "YYYY-MM-dd",
+          "^\\d{4}-(?:0[1-9]|1[0-2])(?:\\s*~\\s*\\d{4}-(?:0[1-9]|1[0-2]))?$",
+          "^\\d{4}$",
+          "^unknown$"
+        ]
+      }
+    },
+    "SelfHosted": {
+      "bundle": "{id}",
+      "entry_id": "{id}",
+      "required": [
+        "id",
+        "title",
+        "source",
+        "url",
+        "published",
+        "captured",
+        "stage",
+        "tags"
+      ],
+      "format": {
+        "id": "^[^/\\\\\\s]+$",
+        "published": [
+          "YYYY-MM-dd",
+          "^\\d{4}-(?:0[1-9]|1[0-2])$",
+          "^\\d{4}$",
+          "^unknown$"
+        ]
+      }
+    },
+    "Bilibili": {
+      "bundle": "{video_id}/{author}_{published}_*",
+      "entry_id": "{video_id}",
+      "required": [
+        "video_id",
+        "title",
+        "source",
+        "url",
+        "published",
+        "captured",
+        "stage",
+        "tags",
+        "authors"
+      ],
+      "format": {
+        "published": [
+          "YYYY-MM-dd",
+          "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2})?(?:Z|[+-]\\d{2}:\\d{2})$"
+        ],
+        "captured": [
+          "YYYY-MM-dd",
+          "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2})?(?:Z|[+-]\\d{2}:\\d{2})$"
+        ]
+      }
+    },
+    "YouTube": {
+      "bundle": "{video_id}/{author}_{published}_*",
+      "entry_id": "{video_id}",
+      "required": [
+        "video_id",
+        "title",
+        "source",
+        "url",
+        "published",
+        "captured",
+        "stage",
+        "tags",
+        "authors"
+      ],
+      "format": {
+        "published": [
+          "YYYY-MM-dd",
+          "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2})?(?:Z|[+-]\\d{2}:\\d{2})$"
+        ],
+        "captured": [
+          "YYYY-MM-dd",
+          "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2})?(?:Z|[+-]\\d{2}:\\d{2})$"
+        ]
+      }
+    },
+    "Vimeo": {
+      "bundle": "{video_id}/{author}_{published}_*",
+      "entry_id": "{video_id}",
+      "encode": {
+        "published": [
+          "unknown",
+          "NA"
+        ]
+      },
+      "required": [
+        "video_id",
+        "title",
+        "source",
+        "url",
+        "published",
+        "captured",
+        "stage",
+        "tags",
+        "authors"
+      ],
+      "format": {
+        "published": [
+          "YYYY-MM-dd",
+          "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2})?(?:Z|[+-]\\d{2}:\\d{2})$",
+          "^unknown$"
+        ]
+      }
+    }
+  }
+}

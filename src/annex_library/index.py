@@ -44,7 +44,7 @@ from .catalog import (
 )
 from .normalize import normalize_doi, normalize_tag, normalize_text
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -621,7 +621,7 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
     if not query.include_notes:
         clauses.append("idx.kind NOT IN ('note')")
     if not query.include_derived:
-        clauses.append("idx.kind IN ('glance','misc-note','misc-legacy','video-summary')")
+        clauses.append("idx.record_path IS NOT NULL")
     if query.text:
         terms = [term for term in normalize_text(query.text).split() if term]
         # Identifiers are not tokenised by ``normalize_text``: an ISBN arrives
@@ -650,7 +650,7 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
     base_sql = f"""
         SELECT * FROM entries idx
         WHERE {where}
-        ORDER BY (idx.kind = 'glance') DESC, idx.captured_date DESC, idx.title COLLATE NOCASE, idx.entry_id
+        ORDER BY (idx.collection = 'DOI') DESC, idx.captured_date DESC, idx.title COLLATE NOCASE, idx.entry_id
     """
     rows = index.conn.execute(base_sql, params).fetchall()
 
@@ -676,7 +676,7 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
             f"""
             SELECT * FROM entries
             WHERE COALESCE(NULLIF(work_id, ''), entry_id) IN ({placeholders})
-            ORDER BY (kind = 'glance') DESC, captured_date DESC, title COLLATE NOCASE, entry_id
+            ORDER BY (collection = 'DOI') DESC, captured_date DESC, title COLLATE NOCASE, entry_id
             """,
             work_keys,
         ).fetchall()
@@ -770,9 +770,15 @@ def _attachments_for(index: Index, entry_pk: int, include_local: bool) -> list[d
 def lookup_by_path(index: Index, rel_path: str) -> dict | None:
     row = index.conn.execute(
         "SELECT idx.* FROM entries idx WHERE idx.record_path = ? "
-        "OR idx.bundle = ? OR idx.entry_id = ?",
-        (rel_path, rel_path, rel_path),
+        "OR idx.bundle = ? OR idx.entry_id = ? "
+        "OR json_extract(idx.extra_json, '$.metadata_path') = ?",
+        (rel_path, rel_path, rel_path, rel_path),
     ).fetchone()
+    if row is None:
+        row = index.conn.execute(
+            "SELECT idx.* FROM entries idx WHERE LOWER(idx.entry_id) = LOWER(?)",
+            (rel_path,),
+        ).fetchone()
     return _row_to_dict(index, row, True) if row else None
 
 

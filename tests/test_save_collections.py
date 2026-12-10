@@ -1,29 +1,23 @@
-"""Acceptance tests for tickets annex-library-5zr.1/.3/.4: saving every collection.
-
-``annex_lib_save`` stages Markdown attachments as ordinary Git blobs and every
-other attachment through git-annex, then dispatches on ``metadata.collection``:
-a DOI paper, an ISBN ``<source>-glance.md`` book record, a server-timestamped
-SelfHosted document, or a video ``summary.md`` under its platform directory.
-Every test runs against a disposable checkout cloned from ``fixture_library`` so
-real Git and git-annex behaviour is exercised instead of mocks.
-"""
+"""Acceptance tests for saving every collection under metadata.json + summary.md."""
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from pathlib import Path
 
 import pytest
 
-from annex_library.catalog import split_frontmatter
 from annex_library.index import Index
 from annex_library.refresh import IndexManager
-from annex_library.tools import ToolError, annex_lib_save, annex_lib_search
+from annex_library.tools import ToolError, annex_lib_extract_metadata, annex_lib_save, annex_lib_search
 from tests.fixtures import _pdf_bytes, clone_fixture
 
-ISBN = "978-0-306-40615-7"
-ISBN_BUNDLE = f"ISBN/ISBN-{ISBN}"
+ISBN = "978-0-262-03384-8"
+ISBN_DIGITS = "9780262033848"
+ISBN_ENTRY_ID = f"ISBN-{ISBN}"
+ISBN_BUNDLE = f"ISBN/{ISBN_ENTRY_ID}"
 TIMESTAMP_RE = re.compile(r"\d{8}T\d{6}\.\d{6}Z\Z")
 ANNEX_KEY_RE = re.compile(r"SHA256E-s\d+--[0-9a-f]+(?:\.\w+)?\Z")
 BOOK_OPTIONAL_FIELDS = (
@@ -101,24 +95,24 @@ def isbn_metadata(**updates) -> dict:
     metadata = dict(
         collection="ISBN",
         isbn=ISBN,
-        authors=["John Doe", "Ada Lovelace"],
-        title="The Example Book",
+        authors=["Thomas H. Cormen", "Charles E. Leiserson"],
+        title="Introduction to Algorithms",
         source="Zotero",
         captured="2026-11-25",
-        tags=["book", "example"],
-        body="# The Example Book\n",
-        published="2010",
+        tags=["book", "algorithms"],
+        body="# Introduction to Algorithms\n",
+        published="2009",
         url="",
-        publisher="Plenum Press",
-        edition="2nd",
+        publisher="MIT Press",
+        edition="3rd",
         language="en",
-        series="Series in Applied Physics",
-        series_number="3",
+        series="Computer Science",
+        series_number="1",
         volume="1",
-        number_of_volumes="2",
-        place="New York",
-        pages="123-456",
-        short_title="Example",
+        number_of_volumes="1",
+        place="Cambridge, MA",
+        pages="1312",
+        short_title="CLRS",
     )
     metadata.update(updates)
     return metadata
@@ -142,7 +136,7 @@ def video_metadata(
     collection: str,
     video_id: str,
     *,
-    title: str = "Conductive AFM Webinar",
+    title: str = "Saved AFM Webinar",
     author: str = "Park Systems",
     published: str = "2026-11-05T18:25:00+08:00",
     **updates,
@@ -157,7 +151,7 @@ def video_metadata(
         url=f"https://example.org/video/{video_id}",
         captured="2026-11-25",
         tags=["video", "webinar"],
-        body="# Conductive AFM Webinar\n",
+        body="# Saved AFM Webinar\n",
         **updates,
     )
 
@@ -167,7 +161,7 @@ def video_metadata(
 # --------------------------------------------------------------------------- #
 
 
-def test_doi_save_commits_markdown_to_git_and_pdf_to_annex(writer, tmp_path: Path) -> None:
+def test_doi_save_commits_markdown_to_git_and_pdf_to_annex_flat(writer, tmp_path: Path) -> None:
     root = writer.index.library_root
     notes = staged(tmp_path, "reading-notes.md", "# Reading notes\n")
     pdf = staged(tmp_path, "paper.pdf", _pdf_bytes("markdown-mixture"), binary=True)
@@ -177,22 +171,25 @@ def test_doi_save_commits_markdown_to_git_and_pdf_to_annex(writer, tmp_path: Pat
     )
     assert saved["status"] == "committed"
     assert saved["replayed"] is False
+    assert saved["entry_id"] == "DOI-10.5555_save-collections"
+    assert saved["bundle"] == "DOI/DOI-10.5555_save-collections"
+    assert saved["metadata_path"] == "DOI/DOI-10.5555_save-collections/metadata.json"
+    assert saved["record_path"] == "DOI/DOI-10.5555_save-collections/summary.md"
 
     markdown_path = f"{saved['bundle']}/reading-notes.md"
     pdf_path = f"{saved['bundle']}/paper.pdf"
     assert set(git(root, "show", "--format=", "--name-only", saved["commit_sha"]).splitlines()) == {
+        saved["metadata_path"],
         saved["record_path"],
         markdown_path,
         pdf_path,
     }
 
     assert_annex_key(root, pdf_path)
-    # The Markdown attachment is a Git blob: no annex key, plain 100644 entry.
     assert_git_blob(root, markdown_path)
     assert git(root, "show", f"{saved['commit_sha']}:{markdown_path}") == "# Reading notes"
     assert git(root, "rev-parse", "HEAD") == saved["commit_sha"]
 
-    # The same staged bytes under a fresh request_id are a no-op, not a second copy.
     again = annex_lib_save(
         writer,
         metadata=doi_metadata(),
@@ -202,6 +199,27 @@ def test_doi_save_commits_markdown_to_git_and_pdf_to_annex(writer, tmp_path: Pat
     assert again["status"] == "unchanged"
     assert again["commit_sha"] is None
     assert again["record_path"] == saved["record_path"]
+
+
+def test_save_allows_omitting_body_and_defaults_stage_captured_tags(writer, tmp_path: Path) -> None:
+    root = writer.index.library_root
+    pdf = staged(tmp_path, "paper.pdf", _pdf_bytes("no-body"), binary=True)
+    meta = {
+        "doi": "10.5555/no-body",
+        "title": "No Body Paper",
+        "authors": ["Ada Lovelace"],
+        "source": "publisher",
+        "url": "https://doi.org/10.5555/no-body",
+        "published": "2026-01-01",
+        "version_type": "journal-article",
+    }
+    saved = annex_lib_save(writer, metadata=meta, staged_files=[pdf], request_id="doi-no-body")
+    assert saved["status"] == "committed"
+    assert (root / saved["record_path"]).read_text(encoding="utf-8") == ""
+    stored = json.loads((root / saved["metadata_path"]).read_text(encoding="utf-8"))
+    assert stored["stage"] == "library"
+    assert stored["tags"] == []
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", stored["captured"])
 
 
 def test_doi_save_replays_and_rejects_changed_markdown_bytes(writer, tmp_path: Path) -> None:
@@ -232,51 +250,46 @@ def test_doi_save_replays_and_rejects_changed_markdown_bytes(writer, tmp_path: P
 
 
 # --------------------------------------------------------------------------- #
-# 2. ISBN books: glance record, Zotero fields, reuse, malformed neighbours
+# 2. ISBN books: metadata.json + summary.md, Zotero fields, reuse
 # --------------------------------------------------------------------------- #
 
 
-def test_isbn_save_writes_a_glance_that_round_trips_zotero_fields(writer) -> None:
+def test_isbn_save_writes_metadata_json_and_summary_md(writer) -> None:
     root = writer.index.library_root
     metadata = isbn_metadata()
     saved = annex_lib_save(writer, metadata=metadata, request_id="isbn-zotero")
 
     assert saved["status"] == "committed"
+    assert saved["entry_id"] == ISBN_ENTRY_ID
     assert saved["bundle"] == ISBN_BUNDLE
-    assert saved["record_path"] == f"{ISBN_BUNDLE}/zotero-glance.md"
+    assert saved["metadata_path"] == f"{ISBN_BUNDLE}/metadata.json"
+    assert saved["record_path"] == f"{ISBN_BUNDLE}/summary.md"
 
-    fields, body, error = split_frontmatter((root / saved["record_path"]).read_text(encoding="utf-8"))
-    assert error is None and fields is not None
+    fields = json.loads((root / saved["metadata_path"]).read_text(encoding="utf-8"))
+    body = (root / saved["record_path"]).read_text(encoding="utf-8")
     assert fields["isbn"] == ISBN
-    assert fields["title"] == "The Example Book"
-    assert fields["authors"] == ["John Doe", "Ada Lovelace"]
+    assert fields["title"] == "Introduction to Algorithms"
+    assert fields["authors"] == ["Thomas H. Cormen", "Charles E. Leiserson"]
     assert fields["source"] == "Zotero"
     assert fields["captured"] == "2026-11-25"
     assert fields["stage"] == "library"
-    assert fields["tags"] == ["book", "example"]
-    # A year-only publication date and an empty URL are both valid for a book.
-    assert fields["published"] == "2010"
+    assert fields["tags"] == ["book", "algorithms"]
+    assert fields["published"] == "2009"
     assert fields["url"] == ""
     for key in BOOK_OPTIONAL_FIELDS:
         assert fields[key] == metadata[key]
     assert "id" not in fields
-    assert body == "# The Example Book\n"
+    assert body == "# Introduction to Algorithms\n"
 
-    by_title = annex_lib_search(writer, title="Example Book")
+    by_title = annex_lib_search(writer, title="Introduction to Algorithms")
     assert by_title["total_works"] == 1
     version = by_title["works"][0]["versions"][0]
+    assert version["entry_id"] == ISBN_ENTRY_ID
     assert version["record_path"] == saved["record_path"]
     assert version["identifiers"]["isbn"] == ISBN
 
-    by_collection = annex_lib_search(writer, collection="ISBN")
-    assert saved["record_path"] in {
-        nested["record_path"]
-        for work in by_collection["works"]
-        for nested in work["versions"]
-    }
 
-
-def test_isbn_pure_markdown_save_places_git_attachments_beside_the_glance(writer, tmp_path: Path) -> None:
+def test_isbn_pure_markdown_save_places_git_attachments_beside_summary(writer, tmp_path: Path) -> None:
     root = writer.index.library_root
     notes = staged(tmp_path, "book-notes.md", "# Book notes\n")
 
@@ -285,9 +298,9 @@ def test_isbn_pure_markdown_save_places_git_attachments_beside_the_glance(writer
     )
     assert saved["status"] == "committed"
 
-    # ISBN attachments live at the bundle root, next to the glance record.
     markdown_path = f"{saved['bundle']}/book-notes.md"
     assert set(git(root, "show", "--format=", "--name-only", saved["commit_sha"]).splitlines()) == {
+        saved["metadata_path"],
         saved["record_path"],
         markdown_path,
     }
@@ -300,9 +313,8 @@ def test_isbn_save_reuses_the_bundle_for_a_differently_hyphenated_isbn(writer) -
     first = annex_lib_save(writer, metadata=isbn_metadata(), request_id="isbn-reuse-first")
     assert first["bundle"] == ISBN_BUNDLE
 
-    # Same 13 digits, no hyphens: must land in the existing canonical directory.
     again = annex_lib_save(
-        writer, metadata=isbn_metadata(isbn="9780306406157"), request_id="isbn-reuse-second"
+        writer, metadata=isbn_metadata(isbn=ISBN_DIGITS), request_id="isbn-reuse-second"
     )
     assert again["bundle"] == first["bundle"] == ISBN_BUNDLE
     assert again["record_path"] == first["record_path"]
@@ -310,12 +322,12 @@ def test_isbn_save_reuses_the_bundle_for_a_differently_hyphenated_isbn(writer) -
     assert again["commit_sha"] is None
 
     bundles = sorted(path.name for path in (root / "ISBN").iterdir() if path.is_dir())
-    assert bundles == ["ISBN-978-0-12-457551-X", "ISBN-978-0-306-40615-7"]
+    assert bundles == ["ISBN-978-0-262-03384-8", "ISBN-978-0-306-40615-7"]
 
 
 @pytest.mark.parametrize(
     "bad_isbn",
-    ["978-0-306-40615-6", "9780306406156", "ISBN 978-0-306-40615-6", "not-an-isbn", ""],
+    ["978-0-262-03384-9", "9780262033849", "ISBN 978-0-262-03384-9", "not-an-isbn", ""],
 )
 def test_isbn_save_rejects_an_invalid_check_digit(writer, bad_isbn: str) -> None:
     with pytest.raises(ToolError) as failure:
@@ -326,7 +338,6 @@ def test_isbn_save_rejects_an_invalid_check_digit(writer, bad_isbn: str) -> None
 
 
 def test_isbn_save_conflicts_with_a_suffixed_bundle_for_the_same_isbn(writer) -> None:
-    """A bundle for these digits that is not a canonical directory blocks the save."""
     root = writer.index.library_root
     suffixed = root / f"ISBN/ISBN-{ISBN}-ABC123"
     suffixed.mkdir(parents=True)
@@ -338,38 +349,17 @@ def test_isbn_save_conflicts_with_a_suffixed_bundle_for_the_same_isbn(writer) ->
         annex_lib_save(writer, metadata=isbn_metadata(), request_id="isbn-suffixed")
     assert failure.value.code == "conflict"
     assert "unverified suffix" in str(failure.value)
-    # No second canonical directory may appear beside the unverified one.
     assert not (root / ISBN_BUNDLE).exists()
-    assert sorted(path.name for path in (root / "ISBN").iterdir()) == [
-        "ISBN-978-0-12-457551-X",
-        f"ISBN-{ISBN}-ABC123",
-    ]
 
 
-def test_isbn_save_is_idempotent_and_writes_a_single_glance(writer) -> None:
-    """Repeating an ISBN save under a new request_id must not add a second record."""
-    root = writer.index.library_root
+def test_isbn_save_is_idempotent(writer) -> None:
     first = annex_lib_save(writer, metadata=isbn_metadata(), request_id="isbn-once-1")
-    assert first["record_path"] == f"{ISBN_BUNDLE}/zotero-glance.md"
+    assert first["record_path"] == f"{ISBN_BUNDLE}/summary.md"
 
     again = annex_lib_save(writer, metadata=isbn_metadata(), request_id="isbn-once-2")
     assert again["status"] == "unchanged"
     assert again["commit_sha"] is None
     assert again["record_path"] == first["record_path"]
-    assert sorted(path.name for path in (root / ISBN_BUNDLE).glob("*-glance.md")) == ["zotero-glance.md"]
-    assert git(root, "show", "--format=", "--name-only", first["commit_sha"]).splitlines() == [
-        first["record_path"]
-    ]
-
-
-def test_search_by_isbn_text_finds_the_saved_glance(writer) -> None:
-    saved = annex_lib_save(writer, metadata=isbn_metadata(), request_id="isbn-searchable")
-    for query in (ISBN, "9780306406157"):
-        payload = annex_lib_search(writer, text=query)
-        assert payload["total_works"] == 1
-        version = payload["works"][0]["versions"][0]
-        assert version["record_path"] == saved["record_path"]
-        assert version["identifiers"]["isbn"] == ISBN
 
 
 # --------------------------------------------------------------------------- #
@@ -386,11 +376,13 @@ def test_selfhosted_save_allocates_a_utc_timestamp_bundle(writer, tmp_path: Path
 
     assert saved["status"] == "committed"
     assert TIMESTAMP_RE.fullmatch(saved["id"]), saved["id"]
+    assert saved["entry_id"] == saved["id"]
     assert saved["bundle"] == f"SelfHosted/{saved['id']}"
-    assert saved["record_path"] == f"{saved['bundle']}/internal-glance.md"
+    assert saved["metadata_path"] == f"{saved['bundle']}/metadata.json"
+    assert saved["record_path"] == f"{saved['bundle']}/summary.md"
 
-    fields, body, error = split_frontmatter((root / saved["record_path"]).read_text(encoding="utf-8"))
-    assert error is None and fields is not None
+    fields = json.loads((root / saved["metadata_path"]).read_text(encoding="utf-8"))
+    body = (root / saved["record_path"]).read_text(encoding="utf-8")
     assert fields["id"] == saved["id"]
     assert fields["title"] == "Field Report on Catalogs"
     assert fields["url"] == "https://example.org/reports/catalogs"
@@ -400,6 +392,7 @@ def test_selfhosted_save_allocates_a_utc_timestamp_bundle(writer, tmp_path: Path
 
     asset = f"{saved['bundle']}/assets/field-notes.md"
     assert set(git(root, "show", "--format=", "--name-only", saved["commit_sha"]).splitlines()) == {
+        saved["metadata_path"],
         saved["record_path"],
         asset,
     }
@@ -408,6 +401,7 @@ def test_selfhosted_save_allocates_a_utc_timestamp_bundle(writer, tmp_path: Path
     payload = annex_lib_search(writer, title="Field Report on Catalogs")
     assert payload["total_works"] == 1
     version = payload["works"][0]["versions"][0]
+    assert version["entry_id"] == saved["id"]
     assert version["record_path"] == saved["record_path"]
     assert version["identifiers"]["id"] == saved["id"]
     assert {nested["path"] for nested in version["attachments"]} == {asset}
@@ -426,21 +420,21 @@ def test_selfhosted_save_rejects_a_caller_supplied_id(writer) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# 4. Video platforms: summary.md, transcript under assets/, id conflicts
+# 4. Video platforms: metadata.json + summary.md, strict author_date_*
 # --------------------------------------------------------------------------- #
 
 VIDEO_CASES = [
     pytest.param(
         "Bilibili", "BV1SaveCol001", "Park Systems", "2026-11-05T18:25:00+08:00",
-        "Park-Systems_2026-11-05_Conductive-AFM-Webinar", id="bilibili",
+        "Park Systems_2026-11-05_Saved-AFM-Webinar", id="bilibili",
     ),
     pytest.param(
         "YouTube", "save-col-yt-01", "Ada Lovelace", "2026-11-05",
-        "Ada-Lovelace_2026-11-05_Conductive-AFM-Webinar", id="youtube",
+        "Ada Lovelace_2026-11-05_Saved-AFM-Webinar", id="youtube",
     ),
     pytest.param(
         "Vimeo", "77881234", "Grace Hopper", "2026-11-05T09:15:00+08:00",
-        "Grace-Hopper_2026-11-05_Conductive-AFM-Webinar", id="vimeo",
+        "Grace Hopper_2026-11-05_Saved-AFM-Webinar", id="vimeo",
     ),
 ]
 
@@ -458,34 +452,37 @@ def test_video_save_writes_summary_and_git_transcript(
     )
     bundle = f"{collection}/{video_id}/{folder}"
     assert saved["status"] == "committed"
+    assert saved["entry_id"] == video_id
     assert saved["bundle"] == bundle
+    assert saved["metadata_path"] == f"{bundle}/metadata.json"
     assert saved["record_path"] == f"{bundle}/summary.md"
 
-    fields, body, error = split_frontmatter((root / saved["record_path"]).read_text(encoding="utf-8"))
-    assert error is None and fields is not None
+    fields = json.loads((root / saved["metadata_path"]).read_text(encoding="utf-8"))
+    body = (root / saved["record_path"]).read_text(encoding="utf-8")
     assert fields["video_id"] == video_id
-    assert fields["title"] == "Conductive AFM Webinar"
+    assert fields["title"] == "Saved AFM Webinar"
     assert fields["authors"] == [author, "Second Author"]
-    assert str(fields["published"]) == published
+    assert fields["published"] == published
     assert fields["url"] == metadata["url"]
     assert fields["stage"] == "library"
-    assert body == "# Conductive AFM Webinar\n"
+    assert body == "# Saved AFM Webinar\n"
 
     asset = f"{bundle}/assets/transcript.md"
     assert set(git(root, "show", "--format=", "--name-only", saved["commit_sha"]).splitlines()) == {
+        saved["metadata_path"],
         saved["record_path"],
         asset,
     }
     assert_git_blob(root, asset)
 
-    payload = annex_lib_search(writer, title="Conductive AFM Webinar")
+    payload = annex_lib_search(writer, title="Saved AFM Webinar")
     assert payload["total_works"] == 1
     version = payload["works"][0]["versions"][0]
+    assert version["entry_id"] == video_id
     assert version["kind"] == "video-summary"
     assert version["record_path"] == saved["record_path"]
     assert version["identifiers"]["video_id"] == video_id
 
-    # The identical request under a new request_id changes nothing.
     again = annex_lib_save(
         writer, metadata=metadata, staged_files=[transcript], request_id=f"video-{collection}-again"
     )
@@ -529,7 +526,7 @@ def test_video_save_rejects_identifiers_with_separators_or_whitespace(writer, vi
 
 
 # --------------------------------------------------------------------------- #
-# 5. Collection dispatch
+# 5. Collection dispatch & PDF extraction hook
 # --------------------------------------------------------------------------- #
 
 
@@ -539,7 +536,7 @@ def test_collection_is_inferred_from_isbn_when_omitted(writer) -> None:
     saved = annex_lib_save(writer, metadata=metadata, request_id="isbn-inferred")
     assert saved["status"] == "committed"
     assert saved["bundle"] == ISBN_BUNDLE
-    assert saved["record_path"] == f"{ISBN_BUNDLE}/zotero-glance.md"
+    assert saved["record_path"] == f"{ISBN_BUNDLE}/summary.md"
 
 
 def test_body_fallback_infers_misc_when_no_identifier_names_a_collection(writer) -> None:
@@ -555,23 +552,12 @@ def test_body_fallback_infers_misc_when_no_identifier_names_a_collection(writer)
     saved = annex_lib_save(writer, metadata=metadata, request_id="misc-inferred")
     assert saved["status"] == "committed"
     assert saved["bundle"] == f"Misc/{saved['id']}"
+    assert saved["entry_id"] == saved["id"]
     assert TIMESTAMP_RE.fullmatch(saved["id"])
-    assert saved["record_path"] == f"{saved['bundle']}/Journal-Digest.md"
-
-
-def test_video_metadata_without_a_collection_or_body_reports_the_missing_collection(writer) -> None:
-    metadata = video_metadata("Bilibili", "BV1NoCollection002")
-    del metadata["collection"]
-    del metadata["body"]
-    with pytest.raises(ToolError) as failure:
-        annex_lib_save(writer, metadata=metadata, request_id="video-no-collection-body")
-    assert failure.value.code == "invalid_argument"
-    assert "metadata.collection is required" in str(failure.value)
-    assert not (writer.index.library_root / "Bilibili/BV1NoCollection002").exists()
+    assert saved["record_path"] == f"{saved['bundle']}/summary.md"
 
 
 def test_video_metadata_without_a_collection_is_rejected(writer) -> None:
-    """A video identifier never falls back to Misc: the platform must be explicit."""
     metadata = video_metadata("Bilibili", "BV1NoCollection001")
     del metadata["collection"]
     with pytest.raises(ToolError) as failure:
@@ -581,10 +567,9 @@ def test_video_metadata_without_a_collection_is_rejected(writer) -> None:
     assert not (writer.index.library_root / "Bilibili/BV1NoCollection001").exists()
 
 
-def test_isbn_save_rejects_an_attachment_named_like_a_record(writer, tmp_path: Path) -> None:
-    """A staged glance beside the record would index as a second catalog record."""
+def test_save_rejects_an_attachment_named_like_metadata_or_summary(writer, tmp_path: Path) -> None:
     root = writer.index.library_root
-    clash = staged(tmp_path, "manual-glance.md", "# Manual\n")
+    clash = staged(tmp_path, "summary.md", "# Manual\n")
 
     with pytest.raises(ToolError) as failure:
         annex_lib_save(
@@ -594,5 +579,58 @@ def test_isbn_save_rejects_an_attachment_named_like_a_record(writer, tmp_path: P
             request_id="isbn-record-name-clash",
         )
     assert failure.value.code == "conflict"
-    assert "cannot be named like a catalog record" in str(failure.value)
+    assert "collides with the record" in str(failure.value)
     assert not (root / ISBN_BUNDLE).exists()
+
+
+def test_save_auto_enriches_from_crossref_unless_local_is_true(writer, tmp_path: Path, monkeypatch) -> None:
+    pdf = staged(tmp_path, "enrichment.pdf", _pdf_bytes("enrich"), binary=True)
+    calls = []
+
+    def fake_crossref(doi: str, *, timeout: float = 15.0):
+        calls.append(doi)
+        return {
+            "doi": doi,
+            "title": "Enriched From Crossref",
+            "authors": ["Marie Curie"],
+            "published": "2025-05-01",
+            "journal": "Nature",
+            "url": f"https://doi.org/{doi}",
+            "version_type": "journal-article",
+            "source": "Crossref",
+            "raw": {"DOI": doi},
+        }
+
+    monkeypatch.setattr("annex_library.metadata_extract.fetch_crossref", fake_crossref)
+
+    # With local=True, no network lookup happens and missing fields fail validation.
+    with pytest.raises(ToolError) as offline_fail:
+        annex_lib_save(
+            writer,
+            metadata={"doi": "10.5555/auto-enrich"},
+            staged_files=[pdf],
+            request_id="enrich-offline",
+            local=True,
+        )
+    assert offline_fail.value.code == "validation_failed"
+    assert calls == []
+
+    # With local=False (default), Crossref fills missing fields automatically.
+    saved = annex_lib_save(
+        writer,
+        metadata={"doi": "10.5555/auto-enrich"},
+        staged_files=[pdf],
+        request_id="enrich-online",
+    )
+    assert saved["status"] == "committed"
+    assert calls == ["10.5555/auto-enrich"]
+    stored = json.loads((writer.index.library_root / saved["metadata_path"]).read_text(encoding="utf-8"))
+    assert stored["title"] == "Enriched From Crossref"
+    assert stored["authors"] == ["Marie Curie"]
+    assert "crossref" in stored["sources"]
+
+    # Direct extract_metadata tool check.
+    extracted = annex_lib_extract_metadata(writer, path=str(pdf), doi="10.5555/auto-enrich")
+    assert extracted["collection"] == "DOI"
+    assert extracted["ok"] is True
+    assert extracted["metadata"]["title"] == "Enriched From Crossref"

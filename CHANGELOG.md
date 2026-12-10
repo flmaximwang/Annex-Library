@@ -8,18 +8,27 @@ set and the `annex-lib` command surface, with their arguments and result shapes.
 
 ### Added
 
-- **Per-checkout catalog configuration.** A Library may carry an optional
-  `config.toml` that selects the accepted collections, bundle-name patterns,
-  identifier formats and extra required fields. `check`, `save` and `edit`
-  enforce it; without the file the built-in rules reproduce the previous layout
-  exactly. `config.example.toml` is a ready-to-copy starting point and
-  `docs/CATALOG-CONFIG.md` is the reference.
-- **Per-collection presets.** `presets/<Collection>.toml` is a complete
-  single-collection `config.toml` for each built-in collection (`DOI.toml`,
-  `ISBN.toml`, `Bilibili.toml`, ...); `presets/README.md` shows how to combine
+- **Per-checkout catalog configuration (`config.json`).** A Library may carry an
+  optional `config.json` that declares project-level `format` rules, enabled
+  collections, `bundle` / `entry_id` templates, `encode` mappings, and
+  `required` fields (`check`, `save`, `edit`, and `extract-metadata` enforce it;
+  without it the built-in defaults apply). `config.example.json` is a
+  ready-to-copy starting point and `docs/CATALOG-CONFIG.md` is the reference.
+- **Per-collection presets.** `presets/<Collection>.json` is a complete
+  single-collection `config.json` for each built-in collection (`DOI.json`,
+  `ISBN.json`, `Bilibili.json`, ...); `presets/README.md` shows how to combine
   several.
-- `annex-lib-check` now returns a `config` object describing the loaded rules,
-  and reports `invalid_config` for a broken file instead of ignoring it.
+- **Built-in PDF metadata extraction (`annex-lib-extract-metadata` / `extract-metadata`).**
+  Uses `pypdf` offline (`/Info`, XMP, first-page DOI/ISBN/title/author) and
+  automatically queries Crossref / OpenLibrary when required bibliography fields
+  are missing unless `--local` (`local=true`) is passed. `save` calls this
+  automatically on PDF saves.
+- **Short `entry_id` as a first-class identifier.** Every collection computes a
+  short `entry_id` (e.g. `DOI-10.1002_smll.202311661`, `ISBN-978-0-306-40615-7`,
+  `BV1YZ4b6gEjv`) returned in search/save/edit results and accepted by
+  `attachments` and `edit`.
+- `annex-lib-check` returns a `config` object describing the loaded rules, and
+  reports `invalid_config` for a broken file instead of ignoring it.
 - **Table output for `annex-lib search`.** `--fmt table` renders one row per
   work using its matched version; `--keys` selects columns (comma-separated or
   repeated, default `title,collection,published,record_path`). JSON remains the
@@ -27,11 +36,21 @@ set and the `annex-lib` command surface, with their arguments and result shapes.
 
 ### Changed
 
+- **Unified `metadata.json` + pure `summary.md` bundle layout.** Replaced YAML
+  frontmatter and per-collection `*-glance.md` / `<topic>.md` filenames with a
+  fixed non-configurable `metadata.json` + pure Markdown `summary.md` pair in
+  every bundle. `save` allows omitting `body` (creating an empty `summary.md`);
+  `check` requires both files in every bundle of an enabled collection.
+- **Flattened DOI layout.** DOI bundles now live directly at
+  `DOI/DOI-<encoded_doi>/` instead of nesting an extra
+  `<Journal>-<Author>-<Date>-<Title>/` subdirectory.
+- **Allowlist bundle scanning.** Catalog scanning matches `metadata.json` /
+  `summary.md` directly and no longer synthesizes records from arbitrary
+  filenames.
 - `annex-lib-save` and `annex-lib-edit` reject work in disabled collections
   with `collection_disabled`; `check` warns about their existing records with
   `collection.disabled` while search keeps finding them.
-- `validate_metadata` takes the catalog spec, so required fields and bundle
-  names follow `config.toml` rather than a fixed table.
+- `validate_metadata` validates `metadata.json` objects against `config.json`.
 
 ## [0.3.0] - 2026-12-09
 

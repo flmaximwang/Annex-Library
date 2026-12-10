@@ -22,7 +22,7 @@ from annex_library.refresh import IndexManager
 from annex_library.server import status_payload
 from annex_library.tool_table import TOOL_BY_COMMAND, TOOL_BY_NAME, make_tool_callable
 from tests.fixtures import clone_fixture
-from tests.test_search import WILEY_DOI, WILEY_GLANCE
+from tests.test_search import WILEY_DOI, WILEY_ENTRY_ID, WILEY_GLANCE
 
 
 def _run(capsys, *argv: str) -> tuple[int, dict]:
@@ -72,6 +72,48 @@ def test_read_commands_return_the_mcp_payload(
 
     expected = make_tool_callable(TOOL_BY_NAME[tool_name], manager)(**kwargs)
     assert _normalize_read(payload) == _normalize_read(expected)
+
+
+def test_attachments_and_edit_accept_short_entry_id(cli_clone: Path, tmp_path: Path, capsys):
+    root = cli_clone
+    index = tmp_path / "cli.sqlite3"
+    code, att = _run(
+        capsys,
+        "attachments",
+        "--entry-id",
+        WILEY_ENTRY_ID,
+        "--library",
+        str(root),
+        "--index",
+        str(index),
+    )
+    assert code == 0
+    assert att["entry_id"] == WILEY_ENTRY_ID
+
+    code, found = _run(
+        capsys, "search", "--doi", WILEY_DOI, "--library", str(root), "--index", str(index)
+    )
+    assert code == 0
+    version = found["works"][0]["versions"][0]
+    code, edited = _run(
+        capsys,
+        "edit",
+        "--path",
+        WILEY_ENTRY_ID,
+        "--revision",
+        version["revision"],
+        "--field-updates",
+        json.dumps({"tags": [*version["tags"], "cli-id-edit"]}),
+        "--request-id",
+        "cli-edit-short-id",
+        "--library",
+        str(root),
+        "--index",
+        str(index),
+    )
+    assert code == 0
+    assert edited["status"] == "committed"
+    assert edited["entry_id"] == WILEY_ENTRY_ID
 
 
 def test_status_returns_the_server_status_payload(fixture_library, manager, tmp_path, capsys):

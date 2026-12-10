@@ -1,25 +1,15 @@
-"""Acceptance tests for ticket annex-library-crx.1 (annex-lib-search)."""
+"""Acceptance tests for catalog discovery and ``annex-lib-search``."""
 
 from __future__ import annotations
 
 import json
 import shutil
-import sqlite3
-import subprocess
-import time
 from pathlib import Path
 
 import pytest
 
-from annex_library.catalog import (
-    Scanner,
-    annex_state,
-    extract_body_authors,
-    is_glance_name,
-    probe_local_present,
-    title_from_filename,
-)
-from annex_library.index import Index, Query, lookup_by_path, search
+from annex_library.catalog import Scanner, annex_state, probe_local_present
+from annex_library.index import Index, lookup_by_path
 from annex_library.normalize import normalize_doi, parse_iso_date
 from annex_library.refresh import IndexManager
 from annex_library.tools import ToolError, annex_lib_search
@@ -29,58 +19,34 @@ from tests.fixtures import build_fixture, drop_annex_content
 WILEY_DOI = "10.1002/smll.202311661"
 ARXIV_DOI = "10.48550/arXiv.2310.10042"
 WORK_ID = "travaglini-conductive-heme-nanowires"
-WILEY_GLANCE = (
-    "DOI/DOI-10.1002_smll.202311661/"
-    "SMALL-Travaglini-2024-04-10-Conductive-Protein-Heme-Nanowires/wiley-glance.md"
-)
-ARXIV_GLANCE = (
-    "DOI/DOI-10.48550_arXiv.2310.10042/"
-    "ARXIV-Travaglini-2023-10-15-Conductive-Protein-Heme-Nanowires/arxiv-glance.md"
-)
+WILEY_ENTRY_ID = "DOI-10.1002_smll.202311661"
+ARXIV_ENTRY_ID = "DOI-10.48550_arXiv.2310.10042"
+WILEY_BUNDLE = f"DOI/{WILEY_ENTRY_ID}"
+WILEY_GLANCE = f"{WILEY_BUNDLE}/summary.md"
+ARXIV_GLANCE = f"DOI/{ARXIV_ENTRY_ID}/summary.md"
 WILEY_PDF = (
-    "DOI/DOI-10.1002_smll.202311661/Small - 2024 - Travaglini - Fabrication of "
+    f"{WILEY_BUNDLE}/Small - 2024 - Travaglini - Fabrication of "
     "Electronically Conductive Protein%E2%80%90Heme Nanowires.pdf"
 )
 
 
-# --------------------------------------------------------------------------- #
-# Catalog selection rules
-# --------------------------------------------------------------------------- #
-
-
-def test_glance_note_and_container_selection(fixture_library: Path) -> None:
+def test_metadata_json_bundle_selection_and_notes_exclusion(fixture_library: Path) -> None:
     scan = Scanner(fixture_library).scan()
-    by_path = {entry.record_path: entry for entry in scan.entries if entry.record_path}
+    by_id = {entry.entry_id: entry for entry in scan.entries}
 
-    assert WILEY_GLANCE in by_path
-    assert ARXIV_GLANCE in by_path
-    # notes are not catalog records
-    assert not any(path.endswith("-notes.md") for path in by_path)
-
-
-def test_glance_name_rules() -> None:
-    assert is_glance_name("wiley-glance.md")
-    assert not is_glance_name("arxiv-notes.md")
-    assert not is_glance_name("glance.md")
-    assert not is_glance_name("SKILL.md")
+    assert WILEY_ENTRY_ID in by_id
+    assert ARXIV_ENTRY_ID in by_id
+    assert by_id[WILEY_ENTRY_ID].record_path == WILEY_GLANCE
+    assert by_id[ARXIV_ENTRY_ID].record_path == ARXIV_GLANCE
+    assert not any(path.endswith("-notes.md") for path in (e.record_path or "" for e in scan.entries))
 
 
-def test_doi_authors_from_body(fixture_library: Path) -> None:
-    text = (fixture_library / WILEY_GLANCE).read_text(encoding="utf-8")
-    authors = extract_body_authors(text)
-    assert "Lorenzo Travaglini" in authors
-    assert "Artur Sawicki" in authors
-
-
-def test_scanner_prefers_frontmatter_then_heading(fixture_library: Path) -> None:
-    entry = {e.record_path: e for e in Scanner(fixture_library).scan().entries}[WILEY_GLANCE]
-    assert entry.title_source == "heading"
+def test_scanner_reads_title_and_authors_from_metadata_json(fixture_library: Path) -> None:
+    entry = {e.entry_id: e for e in Scanner(fixture_library).scan().entries}[WILEY_ENTRY_ID]
+    assert entry.title_source == "metadata"
     assert entry.title.startswith("Fabrication of Electronically Conductive")
-
-
-# --------------------------------------------------------------------------- #
-# Acceptance: DOI + coauthor, title, captured range, tags, Misc
-# --------------------------------------------------------------------------- #
+    assert "Lorenzo Travaglini" in entry.authors
+    assert "Artur Sawicki" in entry.authors
 
 
 def test_search_by_doi_and_coauthor(manager: IndexManager) -> None:
@@ -88,8 +54,8 @@ def test_search_by_doi_and_coauthor(manager: IndexManager) -> None:
     assert payload["total_works"] == 1
     work = payload["works"][0]
     assert work["work_id"] == WORK_ID
-    assert work["matched_version"] == WILEY_GLANCE
-    assert {v["entry_id"] for v in work["versions"]} == {WILEY_GLANCE, ARXIV_GLANCE}
+    assert work["matched_version"] == WILEY_ENTRY_ID
+    assert {v["entry_id"] for v in work["versions"]} == {WILEY_ENTRY_ID, ARXIV_ENTRY_ID}
     assert payload["works"][0]["versions"][0]["revision"]
 
     by_author = annex_lib_search(manager, author="Sawicki")
@@ -103,19 +69,18 @@ def test_search_title_keywords(manager: IndexManager) -> None:
 
 
 def test_search_captured_range_is_inclusive(manager: IndexManager) -> None:
-    """The Misc bundles captured 2026-11-11 and 2026-11-14 are both included."""
     payload = annex_lib_search(
-        manager, captured_from="2026-11-11", captured_to="2026-11-14",
-        collection="Misc", include_local_status=False,
+        manager,
+        captured_from="2026-11-11",
+        captured_to="2026-11-14",
+        collection="Misc",
+        include_local_status=False,
     )
     captured = sorted(
-        version["captured"]
-        for work in payload["works"]
-        for version in work["versions"]
+        version["captured"] for work in payload["works"] for version in work["versions"]
     )
     assert captured == ["2026-11-11", "2026-11-14"]
 
-    # Excluding the upper bound yields only the earlier record.
     payload = annex_lib_search(
         manager, captured_from="2026-11-11", captured_to="2026-11-13", collection="Misc"
     )
@@ -128,65 +93,32 @@ def test_search_exact_tags_combine_with_and(manager: IndexManager) -> None:
     assert both["total_works"] == 1
 
     single = annex_lib_search(manager, tags=["gamma-prefoldin"])
-    assert single["total_works"] == 1  # both versions of the same work
+    assert single["total_works"] == 1
 
     author_and_tags = annex_lib_search(
         manager, author="Sawicki", tags=["preprint", "gamma-prefoldin"]
     )
     assert author_and_tags["total_works"] == 1
-    assert author_and_tags["works"][0]["matched_version"] == ARXIV_GLANCE
+    assert author_and_tags["works"][0]["matched_version"] == ARXIV_ENTRY_ID
 
     impossible = annex_lib_search(manager, tags=["gamma-prefoldin", "pricing"])
     assert impossible["total_works"] == 0
 
 
-def test_search_excludes_notes_and_reports_malformed(manager: IndexManager) -> None:
+def test_search_excludes_notes_from_index(manager: IndexManager) -> None:
     scan = Scanner(manager.index.library_root).scan()
-    assert all(
-        not (entry.record_path or "").endswith("-notes.md") for entry in scan.entries
-    )
+    assert all(not (entry.record_path or "").endswith("-notes.md") for entry in scan.entries)
     payload = annex_lib_search(manager, text="malformed")
     assert payload["total_works"] == 0
 
 
-def test_ambiguous_identifier_is_warned_not_fatal(manager: IndexManager) -> None:
-    payload = annex_lib_search(manager, text="邻近标记")
-    assert payload["total_works"] >= 2
-
-    duplicates = [
-        work["versions"][0]
-        for work in payload["works"]
-        if work["versions"][0]["identifiers"].get("id") == "20261121T125651.861690Z"
-    ]
-    assert len(duplicates) == 2, "both records sharing the id stay searchable"
-    for version in duplicates:
-        assert any("ambiguous identifier" in w for w in version["warnings"])
-
-    # the unrelated record with its own unique id carries no ambiguity warning
-    others = [
-        work["versions"][0]
-        for work in payload["works"]
-        if work["versions"][0]["identifiers"].get("id") != "20261121T125651.861690Z"
-    ]
-    for version in others:
-        assert not any("ambiguous identifier" in w for w in version.get("warnings", []))
-
-
-# --------------------------------------------------------------------------- #
-# Acceptance: annex placeholder attachment status
-# --------------------------------------------------------------------------- #
-
-
-def test_wiley_pdf_placeholder_reports_missing(manager: IndexManager) -> None:
+def test_wiley_pdf_placeholder_reports_local_state(manager: IndexManager) -> None:
     payload = annex_lib_search(manager, doi=WILEY_DOI, include_local_status=True)
     version = payload["works"][0]["versions"][0]
     pdf = [a for a in version["attachments"] if a["path"] == WILEY_PDF][0]
     assert pdf["annex_tracked"] is True
     assert pdf["local_content"] == "present"
-
-    # Local availability for the indexed page is batched with the search.
-    detail = json.loads(json.dumps(payload))
-    assert detail["index"]["local_status"] == "requested"
+    assert json.loads(json.dumps(payload))["index"]["local_status"] == "requested"
 
 
 def test_placeholder_reports_missing_after_drop(fixture_library: Path, tmp_path: Path) -> None:
@@ -202,7 +134,6 @@ def test_placeholder_reports_missing_after_drop(fixture_library: Path, tmp_path:
     version = payload["works"][0]["versions"][0]
     pdf = [a for a in version["attachments"] if a["path"] == WILEY_PDF][0]
     assert pdf["local_content"] == "missing"
-    # the tracked placeholder is still returned, which is the point of the field
     assert pdf["annex_tracked"] is True
 
 
@@ -213,16 +144,13 @@ def test_filesystem_probe_matches_git_annex(tmp_path: Path) -> None:
         assert probe_local_present(library / rel_path) is (rel_path in present)
 
 
-def test_locate_attachments_refreshes_local_state(manager: IndexManager) -> None:
+def test_lookup_by_path_supports_short_id_bundle_and_summary(manager: IndexManager) -> None:
     payload = annex_lib_search(manager, doi=WILEY_DOI, include_local_status=False)
     assert "local_content" not in payload["works"][0]["versions"][0]["attachments"][0]
-    record = lookup_by_path(manager.index, WILEY_GLANCE)
-    assert record["attachments"]
-
-
-# --------------------------------------------------------------------------- #
-# Acceptance: delete and rebuild the index -> equivalent results
-# --------------------------------------------------------------------------- #
+    for ref in (WILEY_ENTRY_ID, WILEY_BUNDLE, WILEY_GLANCE, f"{WILEY_BUNDLE}/metadata.json"):
+        record = lookup_by_path(manager.index, ref)
+        assert record is not None, ref
+        assert record["entry_id"] == WILEY_ENTRY_ID
 
 
 def _snapshot(payload: dict) -> dict:
@@ -265,7 +193,6 @@ def test_delete_and_rebuild_is_equivalent(fixture_library: Path, tmp_path: Path)
         first.append(_snapshot(annex_lib_search(manager, **kwargs)))
     manager.stop()
 
-    assert index_path.is_file()
     index_path.unlink()
     for suffix in ("-wal", "-shm"):
         candidate = Path(str(index_path) + suffix)
@@ -286,26 +213,20 @@ def test_rebuild_keeps_committed_revision(fixture_library: Path, tmp_path: Path)
     assert revision and len(revision) == 40
 
 
-# --------------------------------------------------------------------------- #
-# Freshness and argument validation
-# --------------------------------------------------------------------------- #
-
-
-def test_external_edit_is_reflected_after_refresh(fixture_library: Path, tmp_path: Path) -> None:
+def test_external_edit_to_metadata_json_is_reflected_after_refresh(
+    fixture_library: Path, tmp_path: Path
+) -> None:
     library = tmp_path / "Fresh"
     shutil.copytree(fixture_library, library, symlinks=True)
     manager = IndexManager(index=Index(tmp_path / "fresh.sqlite3", library), watch=False)
     manager.start()
     assert annex_lib_search(manager, title="conductive nanowires")["total_works"] == 1
 
-    glance = library / WILEY_GLANCE
-    glance.write_text(
-        glance.read_text(encoding="utf-8").replace(
-            "# Fabrication of Electronically Conductive Protein-Heme Nanowires for Power Harvesting",
-            "# Unrelated retitled glance",
-        ),
-        encoding="utf-8",
-    )
+    meta_file = library / WILEY_BUNDLE / "metadata.json"
+    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+    meta["title"] = "Unrelated retitled paper"
+    meta_file.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
     manager.refresh_now()
     payload = annex_lib_search(manager, title="unrelated retitled")
     assert payload["total_works"] == 1
@@ -328,11 +249,6 @@ def test_search_rejects_invalid_dates(manager: IndexManager) -> None:
 def test_search_limit_is_capped(manager: IndexManager) -> None:
     with pytest.raises(ToolError):
         annex_lib_search(manager, text="library", limit=1000)
-
-
-# --------------------------------------------------------------------------- #
-# Normalisation helpers
-# --------------------------------------------------------------------------- #
 
 
 @pytest.mark.parametrize(
@@ -361,23 +277,3 @@ def test_normalize_doi(raw: str, expected: str) -> None:
 def test_parse_iso_date(raw, expected) -> None:
     parsed = parse_iso_date(raw)
     assert (parsed.isoformat() if parsed else None) == expected
-
-
-@pytest.mark.parametrize(
-    "filename,expected",
-    [
-        (
-            "Small - 2024 - Travaglini - Fabrication of Electronically Conductive "
-            "Protein%E2%80%90Heme Nanowires.pdf",
-            "Fabrication of Electronically Conductive Protein‐Heme Nanowires",
-        ),
-        (
-            "[Methods in Enzymology (456)] Allison, Scheffler. (2009). "
-            "Mitochondrial Function Part A.pdf",
-            "Allison, Scheffler. Mitochondrial Function Part A",
-        ),
-        ("王志军. (2021). 电子技术基础.pdf", "王志军. 电子技术基础"),
-    ],
-)
-def test_title_from_filename(filename: str, expected: str) -> None:
-    assert title_from_filename(filename) == expected

@@ -1,19 +1,14 @@
-"""The four public MCP tools of the Annex Library service.
-
-Ticket ``annex-library-crx.1`` ships ``annex-lib-search``. The remaining tools
-are declared here so the service has one stable tool surface; they are
-implemented by the follow-up tickets (``.2`` check, ``.3`` save, ``.4`` edit /
-related versions).
-"""
+"""The public tools of the Annex Library service."""
 
 from __future__ import annotations
 
 import subprocess
 import time
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
-from .catalog import annex_present_paths, probe_local_present
+from .catalog import COLLECTIONS, annex_present_paths, probe_local_present
 from .index import Index, Query, lookup_by_path, refresh_local_state, search
+from .metadata_extract import extract_metadata
 from .normalize import parse_iso_date
 from .refresh import IndexManager
 from .spec import SpecError, load_spec
@@ -24,6 +19,7 @@ TOOL_SEARCH = "annex-lib-search"
 TOOL_SAVE = "annex-lib-save"
 TOOL_EDIT = "annex-lib-edit"
 TOOL_CHECK = "annex-lib-check"
+TOOL_EXTRACT_METADATA = "annex-lib-extract-metadata"
 
 
 class ToolError(Exception):
@@ -42,10 +38,6 @@ def _iso_date(value: str | None, field: str) -> str | None:
     if parsed is None:
         raise ToolError(f"{field} is not an ISO date: {value!r}", code="invalid_argument")
     return parsed.isoformat()
-
-
-def _now_iso() -> str:
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 # --------------------------------------------------------------------------- #
@@ -124,16 +116,26 @@ def annex_lib_search(
     elapsed_ms = (time.perf_counter() - started) * 1000
 
     if include_local_status and include_attachments:
-        attachments = [attachment for work in works for version in work.versions
-                       for attachment in version.get("attachments", [])]
+        attachments = [
+            attachment
+            for work in works
+            for version in work.versions
+            for attachment in version.get("attachments", [])
+        ]
         root = index.library_root
         try:
-            present = annex_present_paths(root, sorted({a["path"] for a in attachments if a["annex_tracked"]}))
+            present = annex_present_paths(
+                root, sorted({a["path"] for a in attachments if a["annex_tracked"]})
+            )
         except (OSError, ValueError, subprocess.CalledProcessError) as exc:
             raise ToolError("Unable to query git-annex availability", code="annex_status_failed") from exc
         for attachment in attachments:
             path = attachment["path"]
-            available = path in present if attachment["annex_tracked"] else probe_local_present(root / path)
+            available = (
+                path in present
+                if attachment["annex_tracked"]
+                else probe_local_present(root / path)
+            )
             attachment["local_content"] = "present" if available else "missing"
     if not include_attachments:
         for work in works:
@@ -170,23 +172,27 @@ def annex_lib_locate_attachments(
     """Return tracked attachments for one bundle and their local availability."""
     if not path and not entry_id:
         raise ToolError("path or entry_id is required", code="invalid_argument")
+    key = (path or entry_id or "").rstrip("/")
     manager.ensure_fresh()
     with manager.index.reading():
-        record = lookup_by_path(manager.index, (path or entry_id or "").rstrip("/"))
+        record = lookup_by_path(manager.index, key)
         if record is None:
             raise ToolError(f"no catalog record for {path or entry_id!r}", code="not_found")
         if refresh_local:
             refresh_local_state(manager.index, [a["path"] for a in record.get("attachments", [])])
-            record = lookup_by_path(manager.index, (path or entry_id or "").rstrip("/")) or record
+            record = lookup_by_path(manager.index, key) or record
     attachments = record.get("attachments", [])
     present = sum(1 for a in attachments if a.get("local_content") == "present")
     missing = [
-        a for a in attachments
-        if a.get("local_content") == "missing" or (a.get("annex_tracked") and not a.get("local_content"))
+        a
+        for a in attachments
+        if a.get("local_content") == "missing"
+        or (a.get("annex_tracked") and not a.get("local_content"))
     ]
     return {
         "entry_id": record["entry_id"],
         "record_path": record["record_path"],
+        "metadata_path": record["extra"].get("metadata_path") or f"{record['bundle']}/metadata.json",
         "bundle": record["bundle"],
         "revision": record["revision"],
         "attachments": attachments,
@@ -197,11 +203,6 @@ def annex_lib_locate_attachments(
         },
         "missing": missing,
     }
-
-
-# --------------------------------------------------------------------------- #
-# Placeholders implemented by later tickets
-# --------------------------------------------------------------------------- #
 
 
 def annex_lib_check(manager: IndexManager, *, path: str | None = None) -> dict:
@@ -216,9 +217,13 @@ def annex_lib_check(manager: IndexManager, *, path: str | None = None) -> dict:
     files, diagnostics = check_catalog(root, spec=spec)
     prefix = selected.as_posix()
     if prefix != ".":
-        if not (root / selected).exists() and not any(p == prefix or p.startswith(prefix + "/") for p in files):
+        if not (root / selected).exists() and not any(
+            p == prefix or p.startswith(prefix + "/") for p in files
+        ):
             raise ToolError(f"No such archive path: {prefix}", code="not_found")
-        diagnostics = [d for d in diagnostics if d["path"] == prefix or d["path"].startswith(prefix + "/")]
+        diagnostics = [
+            d for d in diagnostics if d["path"] == prefix or d["path"].startswith(prefix + "/")
+        ]
     return {
         "path": prefix,
         "ok": not any(d["severity"] == "error" for d in diagnostics),
@@ -228,18 +233,111 @@ def annex_lib_check(manager: IndexManager, *, path: str | None = None) -> dict:
 
 
 def annex_lib_save(
-    manager: IndexManager, *, metadata: dict, staged_files: list[str] | None = None, request_id: str | None = None
+    manager: IndexManager,
+    *,
+    metadata: dict,
+    staged_files: list[str] | None = None,
+    request_id: str | None = None,
+    local: bool = False,
 ) -> dict:
     try:
-        return save_record(manager, metadata, staged_files, request_id)
+        return save_record(manager, metadata, staged_files, request_id, local=local)
     except WriteError as exc:
         raise ToolError(str(exc), code=exc.code, detail=exc.detail) from exc
 
 
 def annex_lib_edit(
-    manager: IndexManager, *, path: str, revision: str, field_updates: dict, request_id: str | None = None
+    manager: IndexManager,
+    *,
+    path: str,
+    revision: str,
+    field_updates: dict,
+    request_id: str | None = None,
 ) -> dict:
     try:
         return edit_record(manager, path, revision, field_updates, request_id)
     except WriteError as exc:
         raise ToolError(str(exc), code=exc.code, detail=exc.detail) from exc
+
+
+def annex_lib_extract_metadata(
+    manager: IndexManager,
+    *,
+    path: str,
+    collection: str | None = None,
+    doi: str | None = None,
+    isbn: str | None = None,
+    local: bool = False,
+) -> dict:
+    """Extract metadata from a local PDF (or Library bundle) with optional online enrichment."""
+    if not isinstance(path, str) or not path.strip() or "\x00" in path:
+        raise ToolError("path must be a readable PDF or bundle path", code="invalid_argument")
+    if collection is not None and collection not in COLLECTIONS:
+        raise ToolError(
+            f"collection must be one of: {', '.join(COLLECTIONS)}", code="invalid_argument"
+        )
+
+    root = manager.index.library_root
+    try:
+        spec = load_spec(root)
+    except SpecError as exc:
+        raise ToolError(str(exc), code="invalid_config") from exc
+
+    raw = Path(path)
+    bundle_name: str | None = None
+    pdf_path: Path | None = None
+
+    if raw.is_absolute():
+        if raw.is_dir():
+            bundle_name = raw.name
+            pdfs = sorted(p for p in raw.iterdir() if p.suffix.casefold() == ".pdf")
+            pdf_path = pdfs[0] if pdfs else None
+        elif raw.exists() or raw.is_symlink():
+            pdf_path = raw
+            bundle_name = raw.parent.name
+        else:
+            raise ToolError(f"Path does not exist: {path}", code="not_found")
+    else:
+        rel = PurePosixPath(path)
+        if ".." in rel.parts:
+            raise ToolError("path must stay inside the Library checkout", code="invalid_argument")
+        target = root / rel
+        if not (target.exists() or target.is_symlink()):
+            raise ToolError(f"No such archive path: {path}", code="not_found")
+        if target.is_dir():
+            bundle_name = target.name
+            if collection is None and rel.parts and rel.parts[0] in COLLECTIONS:
+                collection = rel.parts[0]
+            pdfs = sorted(p for p in target.iterdir() if p.suffix.casefold() == ".pdf")
+            pdf_path = pdfs[0] if pdfs else None
+        else:
+            pdf_path = target
+            bundle_name = target.parent.name
+            if collection is None and rel.parts and rel.parts[0] in COLLECTIONS:
+                collection = rel.parts[0]
+
+    seed: dict[str, object] = {}
+    if doi:
+        seed["doi"] = doi
+    if isbn:
+        seed["isbn"] = isbn
+
+    result = extract_metadata(
+        collection=collection,
+        pdf_path=pdf_path,
+        metadata=seed or None,
+        bundle_name=bundle_name,
+        local_only=local,
+        spec=spec,
+    )
+    payload_meta = dict(result["fields"])
+    if result["sources"]:
+        payload_meta["sources"] = result["sources"]
+    return {
+        "collection": result["collection"],
+        "ok": result["ok"],
+        "metadata": payload_meta,
+        "missing": result["missing"],
+        "local_only": result["local_only"],
+        "warnings": result["warnings"],
+    }

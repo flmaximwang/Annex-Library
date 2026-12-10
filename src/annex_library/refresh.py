@@ -67,14 +67,18 @@ class IndexManager:
                 revision = head_revision(root)
                 files, signatures = catalog_snapshot(root)
                 digest = snapshot_digest(signatures, revision)
-                scopes = {
-                    scope for path in self._signatures.keys() | signatures.keys()
+                changed_paths = [
+                    path for path in self._signatures.keys() | signatures.keys()
                     if self._signatures.get(path) != signatures.get(path)
+                ]
+                config_changed = "config.json" in changed_paths
+                scopes = {
+                    scope for path in changed_paths
                     if (scope := catalog_scope(path)) is not None
                 }
                 existing = self.state.stats
                 self.state.checked_at = time.monotonic()
-                if not force and existing and not scopes and revision == existing.revision and self.index.exists():
+                if not force and existing and not config_changed and not scopes and revision == existing.revision and self.index.exists():
                     return False
                 self.state.rebuilding = True
                 with self.index.write_lock():
@@ -87,7 +91,7 @@ class IndexManager:
                             self.state.stats = adopted
                             self.state.last_error = None
                             return False
-                    if force or not existing or not self.index.exists():
+                    if force or config_changed or not existing or not self.index.exists():
                         stats = self.index._build(
                             files=files, signatures=signatures, revision=revision, digest=digest
                         )

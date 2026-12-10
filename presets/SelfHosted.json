@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "format": {
+    "doi": "^10\\.\\d{4,}/[^\\s/]+(?:/[^\\s/]+)*$",
+    "isbn": "^(?:97[89][- ]?)?(?:\\d[- ]?){9}[\\dXx]$",
+    "video_id": "^[^/\\\\\\s]+$",
+    "stage": "^library$",
+    "published": "YYYY-MM-dd",
+    "captured": "YYYY-MM-dd"
+  },
+  "collections": {
+    "SelfHosted": {
+      "bundle": "{id}",
+      "entry_id": "{id}",
+      "required": [
+        "id",
+        "title",
+        "source",
+        "url",
+        "published",
+        "captured",
+        "stage",
+        "tags"
+      ],
+      "format": {
+        "id": "^[^/\\\\\\s]+$",
+        "published": [
+          "YYYY-MM-dd",
+          "^\\d{4}-(?:0[1-9]|1[0-2])$",
+          "^\\d{4}$",
+          "^unknown$"
+        ]
+      }
+    }
+  }
+}

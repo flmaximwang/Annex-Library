@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "format": {
+    "doi": "^10\\.\\d{4,}/[^\\s/]+(?:/[^\\s/]+)*$",
+    "isbn": "^(?:97[89][- ]?)?(?:\\d[- ]?){9}[\\dXx]$",
+    "video_id": "^[^/\\\\\\s]+$",
+    "stage": "^library$",
+    "published": "YYYY-MM-dd",
+    "captured": "YYYY-MM-dd"
+  },
+  "collections": {
+    "ISBN": {
+      "bundle": "ISBN-{isbn}",
+      "entry_id": "ISBN-{isbn}",
+      "required": [
+        "isbn",
+        "title",
+        "source",
+        "published",
+        "captured",
+        "stage",
+        "tags",
+        "authors"
+      ],
+      "format": {
+        "published": [
+          "YYYY-MM-dd",
+          "^\\d{4}-(?:0[1-9]|1[0-2])$",
+          "^\\d{4}$",
+          "^unknown$"
+        ]
+      }
+    }
+  }
+}

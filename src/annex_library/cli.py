@@ -139,10 +139,11 @@ def _git_root(start: Path) -> Path | None:
 
 
 def looks_like_library(root: Path) -> bool:
-    """Return whether ``root`` is a Git checkout with the catalog's collections."""
+    """Return whether ``root`` is a Git checkout with the catalog's collections or config.json."""
     try:
-        return root.is_dir() and (root / ".git").exists() and any(
-            (root / collection).is_dir() for collection in COLLECTIONS
+        return root.is_dir() and (root / ".git").exists() and (
+            (root / "config.json").is_file()
+            or any((root / collection).is_dir() for collection in COLLECTIONS)
         )
     except OSError:
         return False

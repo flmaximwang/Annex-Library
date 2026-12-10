@@ -120,25 +120,25 @@ Errors stay JSON. Object arguments accept inline JSON, `@path/to/file.json` or
 
 ## Catalog configuration
 
-A Library may carry an optional `config.toml` at its root. It selects the
-collections the checkout accepts, the accepted bundle directory names, the
-identifier formats, and extra required frontmatter fields. Without the file the
-built-in rules match [`docs/CATALOG.md`](docs/CATALOG.md); `check`, `save` and
-`edit` read the file on every call and enforce it.
+A Library may carry an optional `config.json` at its root. It declares project-level
+field format rules, enabled catalog collections, `bundle` / `entry_id` templates,
+`encode` mappings, and required metadata fields. Without the file the built-in
+rules match [`docs/CATALOG.md`](docs/CATALOG.md); `check`, `save`, `edit` and
+`extract-metadata` read the file on every call and enforce it.
 
 To adopt it, copy the example and review the result:
 
 ```sh
-cp config.example.toml /path/to/Library/config.toml
+cp config.example.json /path/to/Library/config.json
 annex-lib check --library /path/to/Library
 ```
 
 For a single-format checkout, copy the matching file from
-[`presets/`](presets/) instead (`DOI.toml`, `ISBN.toml`, `Bilibili.toml`, ...).
+[`presets/`](presets/) instead (`DOI.json`, `ISBN.json`, `Bilibili.json`, ...).
 Each preset is a complete config that enables one collection and disables the
 others; [`presets/README.md`](presets/README.md) shows how to combine several.
 
-Commit `config.toml` with the Library so rule changes are reviewable. A broken
+Commit `config.json` with the Library so rule changes are reviewable. A broken
 file is reported as `invalid_config`; it never falls back silently. Disabled
 collections still search, but new saves and edits in them fail with
 `collection_disabled` and `check` warns about their records. The full key
@@ -149,13 +149,14 @@ reference, defaults and a worked example are in
 
 | Tool | Function |
 | --- | --- |
-| `annex-lib-search` | Search by DOI, ISBN (hyphen-insensitive), title, author, tags, capture dates, collection, or free text. Results group linked versions by work and identify the version that matched. |
-| `annex-lib-attachments` | List tracked attachments by `path` or `entry_id`, including git-annex placeholders. Set `refresh_local` to `true` to check current local availability. |
+| `annex-lib-search` | Search by DOI, ISBN (hyphen-insensitive), title, author, tags, capture dates, collection, or free text. Results group linked versions by work and identify the version that matched by short `entry_id`. |
+| `annex-lib-attachments` | List tracked attachments by `path` or short `entry_id`, including git-annex placeholders. Set `refresh_local` to `true` to check current local availability. |
 | `annex-lib-check` | Report archive structure and metadata issues for a Library-relative `path` or the full checkout. |
-| `annex-lib-save` | Archive a prepared record in `DOI`, `ISBN`, `Misc`, `Bilibili`, `YouTube`, `Vimeo` or `SelfHosted`. `metadata.collection` is required for videos and SelfHosted and inferred from `doi`, `isbn` or `body` otherwise; the Markdown `body` is always required. `staged_files` are absolute paths and `request_id` makes retries replay-safe. |
-| `annex-lib-edit` | Apply `field_updates` to the YAML of the record at `path` with the expected `revision` and a stable `request_id`. |
+| `annex-lib-save` | Archive a prepared entry (`metadata.json` + `summary.md`) in `DOI`, `ISBN`, `Misc`, `Bilibili`, `YouTube`, `Vimeo` or `SelfHosted`. `metadata.body` is optional (defaults to empty `summary.md`). Automatically extracts PDF metadata and enriches online via Crossref/OpenLibrary when fields are missing unless `--local` / `local=true` is passed. `staged_files` are absolute paths and `request_id` makes retries replay-safe. |
+| `annex-lib-edit` | Apply `field_updates` to `metadata.json` at `path` or short `entry_id` with the expected `revision` and a stable `request_id`. |
+| `annex-lib-extract-metadata` | Inspect a local PDF (or Library bundle) to extract catalog metadata locally and, unless `--local` / `local=true` is set, query Crossref or OpenLibrary when bibliography fields are missing. |
 
-Saved layouts follow the catalog: DOI writes `DOI/DOI-<doi with / as _>/<journal>-<author>-<date>-<title>/<source>-glance.md`, ISBN writes `ISBN/ISBN-<isbn>/<source>-glance.md` (reusing an existing canonical directory for the same digits), SelfHosted writes `SelfHosted/<UTC timestamp>/<source>-glance.md`, Misc writes `Misc/<UTC timestamp>/<title>.md`, and videos write `<Platform>/<video_id>/<author>_<YYYY-MM-DD>_<short title>/summary.md`. Staged Markdown attachments are committed as ordinary Git files; every other attachment goes to git-annex.
+Saved layouts use `metadata.json` + pure Markdown `summary.md` in every collection: DOI writes `DOI/DOI-<doi with / as _>/`, ISBN writes `ISBN/ISBN-<isbn>/` (reusing an existing canonical directory for the same digits), SelfHosted and Misc write `<Collection>/<UTC timestamp>/`, and videos write `<Platform>/<video_id>/<author>_<YYYY-MM-DD>_<short title>/`. Staged Markdown attachments are committed as ordinary Git files; every other attachment goes to git-annex.
 
 Save and edit return the record locator and local commit SHA on a committed change. Retry `committed_index_pending` with the same request ID and payload to recover search visibility.
 

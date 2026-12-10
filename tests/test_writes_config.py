@@ -1,5 +1,6 @@
-"""Write paths honour the checkout's config.toml."""
+"""Write paths honour the checkout's config.json."""
 
+import json
 import subprocess
 
 import pytest
@@ -39,30 +40,49 @@ def paper(**updates):
     )
 
 
-DOI_RULE = """\
-[[collections.DOI.bundles]]
-pattern = '^DOI-(?P<identifier>10\\.\\d{4,}_.+)$'
-format = "doi"
-decode = { "_" = "/" }
-field = "doi"
-required = ["doi"]
-"""
+DOI_ONLY = {
+    "schema": 1,
+    "format": {
+        "doi": r"^10\.\d{4,}/[^\s/]+(?:/[^\s/]+)*$",
+        "stage": r"^library$",
+        "published": "YYYY-MM-dd",
+        "captured": "YYYY-MM-dd",
+    },
+    "collections": {
+        "DOI": {
+            "bundle": "DOI-{doi}",
+            "entry_id": "DOI-{doi}",
+            "encode": {"doi": ["/", "_"]},
+            "required": [
+                "doi",
+                "title",
+                "source",
+                "url",
+                "published",
+                "captured",
+                "stage",
+                "tags",
+                "authors",
+                "version_type",
+            ],
+        }
+    },
+}
 
-DOI_ONLY = """\
-schema = 1
-
-[collections.DOI]
-required = ["title", "source", "url", "published", "captured", "stage", "tags", "authors", "version_type"]
-
-""" + DOI_RULE
-
-DOI_REQUIRES_JOURNAL = DOI_ONLY.replace(
-    '"version_type"]', '"version_type", "journal"]'
-)
+DOI_REQUIRES_JOURNAL = {
+    **DOI_ONLY,
+    "collections": {
+        "DOI": {
+            **DOI_ONLY["collections"]["DOI"],
+            "required": [*DOI_ONLY["collections"]["DOI"]["required"], "journal"],
+        }
+    },
+}
 
 
-def write_config(root, text):
-    (root / "config.toml").write_text(text)
+def write_config(root, payload):
+    text = payload if isinstance(payload, str) else json.dumps(payload, indent=2) + "\n"
+    (root / "config.json").write_text(text, encoding="utf-8")
 
 
 def assert_no_commit(root, before):
@@ -91,18 +111,18 @@ def test_save_rejects_disabled_collection(writer):
         )
     assert failure.value.code == "collection_disabled"
     assert "ISBN" in str(failure.value)
-    assert "config.toml" in str(failure.value)
+    assert "config.json" in str(failure.value)
     assert_no_commit(root, before)
 
 
 def test_save_rejects_invalid_config(writer):
     root = writer.index.library_root
-    write_config(root, "schema = 1\n[collections.DOI\n")
+    write_config(root, "{not valid json\n")
     before = git(root, "rev-parse", "HEAD")
     with pytest.raises(ToolError) as failure:
         annex_lib_save(writer, metadata=paper(), request_id="broken-config")
     assert failure.value.code == "invalid_config"
-    assert "config.toml" in str(failure.value)
+    assert "config.json" in str(failure.value)
     assert_no_commit(root, before)
 
 
@@ -114,28 +134,20 @@ def test_save_uses_default_spec_without_config(writer):
     assert git(root, "rev-parse", "HEAD") == saved["commit_sha"]
 
 
-def test_save_rejects_doi_when_only_pmid_is_configured(writer):
+def test_save_rejects_doi_when_format_is_narrowed(writer):
     root = writer.index.library_root
-    write_config(
-        root,
-        """\
-schema = 1
-
-[collections.DOI]
-required = ["title", "source", "url", "published", "captured", "stage", "tags", "authors", "version_type"]
-
-[[collections.DOI.bundles]]
-pattern = '^PMID-(?P<identifier>\\d+)$'
-format = "pmid"
-field = "pmid"
-required = ["pmid"]
-""",
-    )
+    narrowed = {
+        **DOI_ONLY,
+        "format": {**DOI_ONLY["format"], "doi": r"^10\.1017/[^\s/]+$"},
+    }
+    write_config(root, narrowed)
     before = git(root, "rev-parse", "HEAD")
     with pytest.raises(ToolError) as failure:
-        annex_lib_save(writer, metadata=paper(), request_id="pmid-only")
+        annex_lib_save(writer, metadata=paper(), request_id="narrowed-only")
     assert failure.value.code == "validation_failed"
-    assert {problem["rule"] for problem in failure.value.detail["diagnostics"]} == {"doi.name"}
+    assert "metadata.format.doi" in {
+        problem["rule"] for problem in failure.value.detail["diagnostics"]
+    }
     assert_no_commit(root, before)
 
 
@@ -146,7 +158,7 @@ def test_save_enforces_configured_required_field(writer):
     with pytest.raises(ToolError) as failure:
         annex_lib_save(writer, metadata=paper(), request_id="needs-journal")
     assert failure.value.code == "validation_failed"
-    assert "frontmatter.required.journal" in {
+    assert "metadata.required.journal" in {
         problem["rule"] for problem in failure.value.detail["diagnostics"]
     }
     assert_no_commit(root, before)
@@ -163,11 +175,11 @@ def test_edit_rejects_disabled_collection(writer):
     with pytest.raises(ToolError) as failure:
         annex_lib_edit(
             writer,
-            path=version["record_path"],
+            path=version["entry_id"],
             revision=version["revision"],
             field_updates={"tags": ["edited"]},
             request_id="edit-disabled",
         )
     assert failure.value.code == "collection_disabled"
-    assert "config.toml" in str(failure.value)
+    assert "config.json" in str(failure.value)
     assert_no_commit(root, before)

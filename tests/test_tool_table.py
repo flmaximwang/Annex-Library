@@ -111,6 +111,7 @@ def test_cli_parser_parses_flags_into_handler_arguments():
         "metadata": {"collection": "Misc", "body": "note"},
         "staged_files": ["/tmp/a.pdf", "/tmp/b.md"],
         "request_id": None,
+        "local": False,
     }
 
     spec, kwargs = parse_cli_args(["search", "--title", "annex", "--no-include-attachments"])

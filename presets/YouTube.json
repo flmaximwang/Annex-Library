@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "format": {
+    "doi": "^10\\.\\d{4,}/[^\\s/]+(?:/[^\\s/]+)*$",
+    "isbn": "^(?:97[89][- ]?)?(?:\\d[- ]?){9}[\\dXx]$",
+    "video_id": "^[^/\\\\\\s]+$",
+    "stage": "^library$",
+    "published": "YYYY-MM-dd",
+    "captured": "YYYY-MM-dd"
+  },
+  "collections": {
+    "YouTube": {
+      "bundle": "{video_id}/{author}_{published}_*",
+      "entry_id": "{video_id}",
+      "required": [
+        "video_id",
+        "title",
+        "source",
+        "url",
+        "published",
+        "captured",
+        "stage",
+        "tags",
+        "authors"
+      ],
+      "format": {
+        "published": [
+          "YYYY-MM-dd",
+          "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2})?(?:Z|[+-]\\d{2}:\\d{2})$"
+        ],
+        "captured": [
+          "YYYY-MM-dd",
+          "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}(?::\\d{2})?(?:Z|[+-]\\d{2}:\\d{2})$"
+        ]
+      }
+    }
+  }
+}

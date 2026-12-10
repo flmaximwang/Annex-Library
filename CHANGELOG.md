@@ -4,7 +4,12 @@ All notable changes to Annex Library are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/): the public surface is the MCP tool
 set and the `annex-lib` command surface, with their arguments and result shapes.
 
-## [Unreleased]
+## [0.4.0] - 2026-12-10
+
+Annex Library moves to declarative `config.json` configuration, unified
+`metadata.json` + pure Markdown `summary.md` bundles, flattened `DOI` layout,
+first-class short `entry_id` identifiers, and built-in PDF metadata
+extraction with automatic Crossref/OpenLibrary enrichment.
 
 ### Added
 

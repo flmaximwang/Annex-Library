@@ -59,7 +59,7 @@ python3 -m venv .venv
 | --- | --- | --- |
 | MCP server | `annex-library-mcp` over stdio | A long-lived MCP client should expose the tools as part of its own session and you can edit that client's configuration. |
 | CLI | `annex-lib <command>` | You are in a shell or a script, or an agent needs one call per process and one JSON document back. It needs no MCP configuration and works at project level. |
-| Skill | [`skills/annex-library/SKILL.md`](skills/annex-library/SKILL.md) | An agent loads skills rather than MCP tools; the skill carries the catalog rules, write contract and retry semantics on top of the CLI. It requires `annex-lib` 0.3.0 or newer. |
+| Skill | [`skills/annex-library/SKILL.md`](skills/annex-library/SKILL.md) | An agent loads skills rather than MCP tools; the skill carries the catalog rules, write contract and retry semantics on top of the CLI. It requires `annex-lib` 0.4.0 or newer. |
 
 The MCP registrations and the CLI parser are generated from the same tool table
 (`src/annex_library/tool_table.py`), so tool names, arguments and descriptions

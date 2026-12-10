@@ -20,7 +20,7 @@ requires, and how to retry. For flags and defaults, run `annex-lib <cmd> --help`
 
 ```sh
 command -v git-annex   # must print a path
-annex-lib --version    # must be 0.3.0 or newer (0.4.0+ for metadata.json + summary.md)
+annex-lib --version    # must be 0.4.0 or newer
 ```
 
 `uv` does **not** provide git-annex. A missing git-annex blocks

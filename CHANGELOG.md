@@ -4,6 +4,27 @@ All notable changes to Annex Library are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/): the public surface is the MCP tool
 set and the `annex-lib` command surface, with their arguments and result shapes.
 
+## [Unreleased]
+
+### Added
+
+- **Per-checkout catalog configuration.** A Library may carry an optional
+  `config.toml` that selects the accepted collections, bundle-name patterns,
+  identifier formats and extra required fields. `check`, `save` and `edit`
+  enforce it; without the file the built-in rules reproduce the previous layout
+  exactly. `config.example.toml` is a ready-to-copy starting point and
+  `docs/CATALOG-CONFIG.md` is the reference.
+- `annex-lib-check` now returns a `config` object describing the loaded rules,
+  and reports `invalid_config` for a broken file instead of ignoring it.
+
+### Changed
+
+- `annex-lib-save` and `annex-lib-edit` reject work in disabled collections
+  with `collection_disabled`; `check` warns about their existing records with
+  `collection.disabled` while search keeps finding them.
+- `validate_metadata` takes the catalog spec, so required fields and bundle
+  names follow `config.toml` rather than a fixed table.
+
 ## [0.3.0] - 2026-12-09
 
 Annex Library gains a scriptable entry point and an agent skill while keeping

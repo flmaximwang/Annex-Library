@@ -113,6 +113,28 @@ Every invocation prints one JSON document on stdout, including failures, and
 exits non-zero on error. Object arguments accept inline JSON, `@path/to/file.json`
 or `-` for stdin.
 
+## Catalog configuration
+
+A Library may carry an optional `config.toml` at its root. It selects the
+collections the checkout accepts, the accepted bundle directory names, the
+identifier formats, and extra required frontmatter fields. Without the file the
+built-in rules match [`docs/CATALOG.md`](docs/CATALOG.md); `check`, `save` and
+`edit` read the file on every call and enforce it.
+
+To adopt it, copy the example and review the result:
+
+```sh
+cp config.example.toml /path/to/Library/config.toml
+annex-lib check --library /path/to/Library
+```
+
+Commit `config.toml` with the Library so rule changes are reviewable. A broken
+file is reported as `invalid_config`; it never falls back silently. Disabled
+collections still search, but new saves and edits in them fail with
+`collection_disabled` and `check` warns about their records. The full key
+reference, defaults and a worked example are in
+[`docs/CATALOG-CONFIG.md`](docs/CATALOG-CONFIG.md).
+
 ## Tools
 
 | Tool | Function |

@@ -135,9 +135,14 @@ Rules that follow from this:
 ### check
 
 `check --path <relative path>` (omit for the whole checkout) returns `ok` and
-`diagnostics[]` with `rule`, `severity`, `message` and `repair`. It is read-only;
-run it before and after a write. It does not inspect uncommitted Git state or
-replace a diff review.
+`diagnostics[]` with `rule`, `severity`, `message` and `repair`, plus a `config`
+object describing the rules in force. It is read-only; run it before and after a
+write. It does not inspect uncommitted Git state or replace a diff review.
+
+A Library may carry an optional `config.toml` at its root (see
+`docs/CATALOG-CONFIG.md`). `check`, `save` and `edit` read it on every call:
+it selects enabled collections, accepted bundle names, identifier formats and
+extra required fields. Without it the built-in defaults apply.
 
 ## 5. Writing
 
@@ -183,7 +188,10 @@ checkout.
 * **Never pass `id`.** It is rejected with `invalid_argument`; the service
   allocates the `Misc`/`SelfHosted` UTC timestamp id and the bundle directory.
 
-Required YAML on a write (`validate_metadata(..., writing=True)` is strict):
+Required YAML on a write (`validate_metadata(..., writing=True)` is strict). The
+table shows the built-in defaults; a `config.toml` may add required fields or
+disable a collection, in which case `save`/`edit` fail with
+`collection_disabled` or a validation diagnostic before committing:
 
 | Collection | Required fields beyond `title` |
 | --- | --- |
@@ -268,6 +276,8 @@ Read `error.code`, not just the message.
 | 1 | `not_found` | No record for the path/entry id. |
 | 1 | `conflict` | Stale revision, existing different record/attachment, id reused with another payload, dirty Git state. |
 | 1 | `validation_failed` | Metadata violates a catalog rule; see `diagnostics`. |
+| 1 | `collection_disabled` | The checkout's `config.toml` does not enable this collection. |
+| 1 | `invalid_config` | `config.toml` is unreadable or invalid; report it, do not bypass the write. |
 | 1 | `annex_status_failed` | git-annex query failed; check the preflight. |
 | 1 | `git_failed` / `write_failed` / `recovery_required` | Git or filesystem failure. Stop, inspect, report; do not run destructive Git cleanup. |
 | 2 | `usage` | Bad/missing flag, malformed JSON object, unreadable `@file`. Fix the invocation; retrying unchanged cannot help. |

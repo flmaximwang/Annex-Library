@@ -22,12 +22,17 @@ from annex_library.refresh import IndexManager
 from annex_library.server import status_payload
 from annex_library.tool_table import TOOL_BY_COMMAND, TOOL_BY_NAME, make_tool_callable
 from tests.fixtures import clone_fixture
-from tests.test_search import WILEY_GLANCE
+from tests.test_search import WILEY_DOI, WILEY_GLANCE
 
 
 def _run(capsys, *argv: str) -> tuple[int, dict]:
     code = cli.main(list(argv))
     return code, json.loads(capsys.readouterr().out)
+
+
+def _run_text(capsys, *argv: str) -> tuple[int, str]:
+    code = cli.main(list(argv))
+    return code, capsys.readouterr().out
 
 
 def _normalize_read(payload: dict) -> dict:
@@ -346,3 +351,111 @@ def test_version_prints_the_package_version(capsys):
         cli.main(["--version"])
     assert exit_info.value.code == 0
     assert capsys.readouterr().out.strip() == __version__
+
+
+def test_search_table_formats_selected_keys(fixture_library, tmp_path, capsys):
+    code, out = _run_text(
+        capsys,
+        "search",
+        "--doi",
+        WILEY_DOI,
+        "--fmt",
+        "table",
+        "--keys",
+        "title,collection,record_path",
+        "--library",
+        str(fixture_library),
+        "--index",
+        str(tmp_path / "cli.sqlite3"),
+    )
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[0].split() == ["title", "collection", "record_path"]
+    rows = [line for line in lines[2:] if line.strip()]
+    assert len(rows) == 1
+    assert "DOI" in rows[0]
+    assert WILEY_GLANCE in rows[0]
+
+
+def test_search_table_defaults_to_common_columns(fixture_library, tmp_path, capsys):
+    code, out = _run_text(
+        capsys,
+        "search",
+        "--doi",
+        WILEY_DOI,
+        "--fmt",
+        "table",
+        "--library",
+        str(fixture_library),
+        "--index",
+        str(tmp_path / "cli.sqlite3"),
+    )
+    assert code == 0
+    assert out.splitlines()[0].split() == ["title", "collection", "published", "record_path"]
+
+
+def test_search_table_keys_are_repeatable_and_deduplicated(fixture_library, tmp_path, capsys):
+    code, out = _run_text(
+        capsys,
+        "search",
+        "--doi",
+        WILEY_DOI,
+        "--fmt",
+        "table",
+        "--keys",
+        "title",
+        "--keys",
+        "collection,title",
+        "--library",
+        str(fixture_library),
+        "--index",
+        str(tmp_path / "cli.sqlite3"),
+    )
+    assert code == 0
+    assert out.splitlines()[0].split() == ["title", "collection"]
+
+
+def test_search_table_without_matches_is_header_only(fixture_library, tmp_path, capsys):
+    code, out = _run_text(
+        capsys,
+        "search",
+        "--title",
+        "no-such-work-anywhere",
+        "--fmt",
+        "table",
+        "--library",
+        str(fixture_library),
+        "--index",
+        str(tmp_path / "cli.sqlite3"),
+    )
+    assert code == 0
+    assert len([line for line in out.splitlines() if line.strip()]) == 2
+
+
+def test_render_table_aligns_wide_characters():
+    text = cli.render_table(
+        ("title", "marker"),
+        [{"title": "中文标题", "marker": "1"}, {"title": "abcd", "marker": "2"}],
+    )
+    lines = text.splitlines()
+    prefixes = [line.split(marker, 1)[0] for line, marker in zip(lines[2:], "12")]
+    assert lines[2].startswith("中文标题")
+    assert cli._display_width(prefixes[0]) == cli._display_width(prefixes[1]) == 10
+
+
+def test_keys_require_table_format(fixture_library, tmp_path, capsys):
+    code, payload = _run(
+        capsys,
+        "search",
+        "--doi",
+        WILEY_DOI,
+        "--keys",
+        "title",
+        "--library",
+        str(fixture_library),
+        "--index",
+        str(tmp_path / "cli.sqlite3"),
+    )
+    assert code == 2
+    assert payload["error"]["code"] == "usage"
+    assert "--fmt table" in payload["error"]["message"]

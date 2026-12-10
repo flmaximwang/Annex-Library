@@ -1,14 +1,15 @@
 """The ``annex-lib`` command line.
 
 One invocation runs exactly one tool (or ``status``) against one Library
-checkout, writes one JSON document to stdout and exits. There is no watchdog:
-the selected tool performs its own freshness check, the manager is closed and
-the process ends.
+checkout, writes one document to stdout and exits. The default document is the
+agent-friendly JSON payload; ``search --fmt table`` renders the same results as
+a human-readable table. There is no watchdog: the selected tool performs its own
+freshness check, the manager is closed and the process ends.
 
 The subcommands and their flags come from :mod:`annex_library.tool_table`, the
 same table that registers the MCP tools, so the two surfaces cannot drift.
-Only ``status`` and the two payload conveniences (``@file`` and ``-`` for
-stdin) are CLI-specific.
+Only ``status``, the search output format (``--fmt``/``--keys``) and the two
+payload conveniences (``@file`` and ``-`` for stdin) are CLI-specific.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import json
 import os
 import subprocess
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -97,6 +99,22 @@ def build_parser(prog: str = "annex-lib") -> argparse.ArgumentParser:
         parents=[common],
         help="Print the index status",
         description="Report the resolved Library, index and freshness status.",
+    )
+    search_parser = subparsers.choices["search"]
+    search_parser.add_argument(
+        "--fmt",
+        choices=("json", "table"),
+        default="json",
+        help="Output format: agent-friendly JSON (default) or a human-readable table.",
+    )
+    search_parser.add_argument(
+        "--keys",
+        action="append",
+        metavar="KEY[,KEY]",
+        help=(
+            "Columns for --fmt table, comma-separated or repeated "
+            f"(default: {','.join(DEFAULT_TABLE_KEYS)})."
+        ),
     )
     for command in ("save", "edit"):
         subparsers.choices[command].epilog = _PAYLOAD_HELP
@@ -228,13 +246,122 @@ def _error_payload(code: str, message: str, detail: dict | None = None) -> dict:
     return {"error": error}
 
 
+DEFAULT_TABLE_KEYS = ("title", "collection", "published", "record_path")
+
+
+def _display_width(text: str) -> int:
+    """Terminal cells occupied by ``text`` (CJK wide characters count as two)."""
+    width = 0
+    for character in text:
+        if unicodedata.combining(character):
+            continue
+        width += 2 if unicodedata.east_asian_width(character) in ("W", "F") else 1
+    return width
+
+
+def _cell(value: Any) -> str:
+    """Render one table cell without newlines or tabs."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, (list, tuple)):
+        if all(isinstance(item, str) for item in value):
+            text = ", ".join(value)
+        else:
+            text = json.dumps(value, ensure_ascii=False)
+    elif isinstance(value, dict):
+        text = json.dumps(value, ensure_ascii=False, sort_keys=True)
+    else:
+        text = str(value)
+    return text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+
+
+def _lookup(row: dict, key: str) -> Any:
+    """Resolve ``key`` or a dotted path such as ``extra.platform``."""
+    if key in row:
+        return row[key]
+    value: Any = row
+    for part in key.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return None
+        value = value[part]
+    return value
+
+
+def _table_rows(payload: dict) -> list[dict]:
+    """Flatten each returned work to its matched version for one table row."""
+    rows: list[dict] = []
+    for work in payload.get("works") or []:
+        versions = work.get("versions") or []
+        matched = work.get("matched_version")
+        version = next((item for item in versions if item.get("entry_id") == matched), None)
+        if version is None and versions:
+            version = versions[0]
+        row = dict(version or {})
+        row["work_id"] = work.get("work_id", "")
+        row["matched_version"] = matched or ""
+        row["version_count"] = len(versions)
+        rows.append(row)
+    return rows
+
+
+def render_table(keys: Sequence[str], rows: Sequence[dict]) -> str:
+    """Render selected keys as an aligned, borderless table."""
+    columns = list(keys)
+    cells = [[_cell(_lookup(row, key)) for key in keys] for row in rows]
+    widths = [
+        max([_display_width(keys[index]), *(_display_width(row[index]) for row in cells)])
+        for index in range(len(keys))
+    ]
+
+    def line(values: Sequence[str]) -> str:
+        return "  ".join(
+            value + " " * (widths[index] - _display_width(value))
+            for index, value in enumerate(values)
+        ).rstrip()
+
+    output = [line(columns), "  ".join("-" * width for width in widths)]
+    output.extend(line(row) for row in cells)
+    return "\n".join(output)
+
+
+def _table_keys(raw: Sequence[str] | None) -> list[str]:
+    """Normalize repeated/comma-separated ``--keys`` values, dropping duplicates."""
+    if raw is None:
+        return list(DEFAULT_TABLE_KEYS)
+    keys: list[str] = []
+    for group in raw:
+        for part in group.split(","):
+            key = part.strip()
+            if key and key not in keys:
+                keys.append(key)
+    if not keys:
+        raise CLIError("usage", "--keys must name at least one key", exit_code=2)
+    return keys
+
+
+def _write_table(payload: dict, keys: Sequence[str]) -> None:
+    sys.stdout.write(render_table(keys, _table_rows(payload)) + "\n")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one command; return the process exit code."""
     try:
         namespace = build_parser().parse_args(
             _expand_payload_args(sys.argv[1:] if argv is None else argv)
         )
-        _write_json(run(namespace))
+        table_keys: list[str] | None = None
+        if namespace.command == "search":
+            if namespace.keys and namespace.fmt != "table":
+                raise CLIError("usage", "--keys requires --fmt table", exit_code=2)
+            if namespace.fmt == "table":
+                table_keys = _table_keys(namespace.keys)
+        payload = run(namespace)
+        if table_keys is not None:
+            _write_table(payload, table_keys)
+        else:
+            _write_json(payload)
         return 0
     except CLIError as exc:
         _write_json(_error_payload(exc.code, str(exc), exc.detail))

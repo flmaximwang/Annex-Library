@@ -78,8 +78,10 @@ across Libraries is safe but wastes a rebuild.
 | `status` | Report the resolved Library, index and freshness. |
 
 `--metadata` and `--field-updates` take inline JSON, `@path/to/file.json`, or `-`
-for stdin. `--tags` and `--staged-files` are repeatable for lists. Parse stdout
-as JSON even on failure; do not scrape stderr.
+for stdin. `--tags` and `--staged-files` are repeatable for lists. `search` also
+accepts `--fmt table` with `--keys title,collection,...` for a human-readable
+listing; automation should keep the default JSON. Parse stdout as JSON even on
+failure; do not scrape stderr.
 
 ## 3. What counts as a record
 

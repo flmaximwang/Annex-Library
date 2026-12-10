@@ -20,6 +20,10 @@ set and the `annex-lib` command surface, with their arguments and result shapes.
   several.
 - `annex-lib-check` now returns a `config` object describing the loaded rules,
   and reports `invalid_config` for a broken file instead of ignoring it.
+- **Table output for `annex-lib search`.** `--fmt table` renders one row per
+  work using its matched version; `--keys` selects columns (comma-separated or
+  repeated, default `title,collection,published,record_path`). JSON remains the
+  default for scripts and agents.
 
 ### Changed
 

@@ -100,6 +100,8 @@ client, run `annex-library-mcp --library /path/to/Library --status` (or
 annex-lib --version
 annex-lib status --library /path/to/Library
 annex-lib search --library /path/to/Library --title "conductive protein heme"
+annex-lib search --library /path/to/Library --title "conductive protein heme" \
+  --fmt table --keys title,collection,published,record_path
 annex-lib check --library /path/to/Library --path DOI
 ```
 
@@ -109,9 +111,12 @@ like a Library, then `~/digitalmind/Library`. Run `annex-lib <command> --help`
 for flags and defaults; the [skill](skills/annex-library/SKILL.md) covers the
 catalog rules, required metadata and exit codes.
 
-Every invocation prints one JSON document on stdout, including failures, and
-exits non-zero on error. Object arguments accept inline JSON, `@path/to/file.json`
-or `-` for stdin.
+Every invocation prints one JSON document on stdout by default, including
+failures, and exits non-zero on error. `search` can instead render a
+human-readable table with `--fmt table`; `--keys` selects its columns
+(comma-separated or repeated, default `title,collection,published,record_path`).
+Errors stay JSON. Object arguments accept inline JSON, `@path/to/file.json` or
+`-` for stdin.
 
 ## Catalog configuration
 

@@ -30,6 +30,7 @@ from .catalog import (
 )
 from .normalize import normalize_doi, parse_iso_date
 from .refresh import IndexManager
+from .spec import CatalogSpec, SpecError, load_spec
 from .validation import (
     DOI,
     ISBN_NAME,
@@ -268,6 +269,16 @@ def save_record(manager: IndexManager, metadata: dict, staged_files: list[str] |
         raise WriteError("invalid_argument", f"Save supports the collections: {', '.join(COLLECTIONS)}")
     if not isinstance(body, str) or not body.strip():
         raise WriteError("invalid_argument", "metadata.body must be a nonempty Markdown string")
+    try:
+        spec = load_spec(manager.index.library_root)
+    except SpecError as exc:
+        raise WriteError("invalid_config", str(exc)) from exc
+    if not spec.enabled(collection):
+        raise WriteError(
+            "collection_disabled",
+            f"Collection {collection} is not enabled by config.toml",
+            collection=collection,
+        )
     if "id" in fields:
         raise WriteError("invalid_argument", "The service allocates Misc and SelfHosted IDs")
     body = body if body.endswith("\n") else body + "\n"
@@ -309,7 +320,7 @@ def save_record(manager: IndexManager, metadata: dict, staged_files: list[str] |
             "attachments": {name: _digest(path) for name, path in staged.items()},
         }
         return execute_write(manager, "save", request_id, encoded_payload,
-                             lambda root: _prepare_save(root, collection, fields, body, staged))
+                             lambda root: _prepare_save(root, collection, fields, body, staged, spec=spec))
 
 
 def _valid_video_id(value: str) -> bool:
@@ -369,7 +380,15 @@ def _plan_attachments(
             plan.attachments[path] = source
 
 
-def _prepare_save(root: Path, collection: str, fields: dict, body: str, staged: dict[str, Path]) -> WritePlan:
+def _prepare_save(
+    root: Path,
+    collection: str,
+    fields: dict,
+    body: str,
+    staged: dict[str, Path],
+    *,
+    spec: CatalogSpec,
+) -> WritePlan:
     fields = dict(fields)
     title = _slug(fields.get("title") if isinstance(fields.get("title"), str) else "", "Untitled")
     if collection == "Misc":
@@ -418,7 +437,7 @@ def _prepare_save(root: Path, collection: str, fields: dict, body: str, staged: 
         record = glances[0] if glances else f"{bundle}/{journal}-{_slug(author, 'Author')}-{date}-{title}/{source}-glance.md"
         asset_prefix = bundle
 
-    problems = validate_metadata(record, collection, fields, writing=True)
+    problems = validate_metadata(record, collection, fields, writing=True, spec=spec)
     if problems:
         raise WriteError("validation_failed", "Record metadata failed validation", diagnostics=problems)
     locator = {"bundle": bundle, "record_path": record}
@@ -499,14 +518,32 @@ def edit_record(
     immutable = {"doi", "DOI", "id", "pmid", "arxiv_id", "video_id", "isbn"}
     if immutable & field_updates.keys():
         raise WriteError("invalid_argument", "Catalog identifiers are fixed by the archive path")
+    try:
+        spec = load_spec(manager.index.library_root)
+    except SpecError as exc:
+        raise WriteError("invalid_config", str(exc)) from exc
+    collection = parts[0]
+    if not spec.enabled(collection):
+        raise WriteError(
+            "collection_disabled",
+            f"Collection {collection} is not enabled by config.toml",
+            path=path,
+        )
     return execute_write(
         manager, "edit", request_id,
         {"path": path, "revision": revision, "field_updates": field_updates},
-        lambda root: _prepare_edit(root, path, revision, field_updates),
+        lambda root: _prepare_edit(root, path, revision, field_updates, spec=spec),
     )
 
 
-def _prepare_edit(root: Path, path: str, revision: str, field_updates: dict) -> WritePlan:
+def _prepare_edit(
+    root: Path,
+    path: str,
+    revision: str,
+    field_updates: dict,
+    *,
+    spec: CatalogSpec,
+) -> WritePlan:
     source = _ensure_safe(root, path)
     if source.is_symlink() or not source.is_file():
         raise WriteError("conflict", "The selected record moved or was removed", path=path)
@@ -530,8 +567,8 @@ def _prepare_edit(root: Path, path: str, revision: str, field_updates: dict) -> 
         raise WriteError("validation_failed", error or "Record has no YAML frontmatter", path=path)
 
     updated = {**fields, **field_updates}
-    existing = validate_metadata(path, entry.collection, fields, writing=True)
-    problems = [problem for problem in validate_metadata(path, entry.collection, updated, writing=True)
+    existing = validate_metadata(path, entry.collection, fields, writing=True, spec=spec)
+    problems = [problem for problem in validate_metadata(path, entry.collection, updated, writing=True, spec=spec)
                 if problem not in existing or problem["rule"].rsplit(".", 1)[-1] in field_updates]
     if problems:
         raise WriteError("validation_failed", "Record metadata failed validation", diagnostics=problems)

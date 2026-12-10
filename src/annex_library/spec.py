@@ -53,7 +53,7 @@ DEFAULT_CONFIG = json.dumps(
             "DOI": {
                 "bundle": "DOI-{doi}",
                 "entry_id": "DOI-{doi}",
-                "encode": {"doi": ["/", "_"]},
+                "encode": {"doi": [["/", "_"], [":", "_"], ["<", "_"], [">", "_"]]},
                 "required": [
                     "doi",
                     "title",

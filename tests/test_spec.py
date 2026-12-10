@@ -213,3 +213,15 @@ def test_describe_round_trips_and_is_frozen() -> None:
     )
     assert reparsed.describe()["collections"] == payload["collections"]
     assert reparsed.describe()["format"] == payload["format"]
+
+
+def test_default_doi_encode_handles_slash_colon_and_angle_brackets() -> None:
+    spec = parse_spec(DEFAULT_CONFIG, source="default")
+    doi_col = spec.collection("DOI")
+    assert doi_col is not None
+    assert doi_col.render_bundle(
+        {"doi": "10.1002/1439-7641(20020315)3:3<276::AID-CPHC276>3.0.CO;2-A"}
+    ) == "DOI-10.1002_1439-7641(20020315)3_3_276__AID-CPHC276_3.0.CO;2-A"
+    assert doi_col.render_bundle(
+        {"doi": "10.1023/B:JSFG.0000029237.70316.52"}
+    ) == "DOI-10.1023_B_JSFG.0000029237.70316.52"

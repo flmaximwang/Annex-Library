@@ -19,7 +19,7 @@ Every catalog record lives inside a bundle directory under one of the seven coll
 
 | Collection | `bundle` template | `entry_id` template | Record path |
 | --- | --- | --- | --- |
-| `DOI` | `DOI-{doi}` (`encode: {"doi": ["/", "_"]}`) | `DOI-{doi}` | `DOI/DOI-<encoded_doi>/summary.md` |
+| `DOI` | `DOI-{doi}` (`encode: {"doi": [["/", "_"], [":", "_"], ["<", "_"], [">", "_"]]}`) | `DOI-{doi}` | `DOI/DOI-<encoded_doi>/summary.md` |
 | `ISBN` | `ISBN-{isbn}` | `ISBN-{isbn}` | `ISBN/ISBN-<isbn>/summary.md` |
 | `Misc` | `{id}` (UTC `YYYYMMDDTHHMMSS.ffffffZ`) | `{id}` | `Misc/<id>/summary.md` |
 | `SelfHosted` | `{id}` | `{id}` | `SelfHosted/<id>/summary.md` |

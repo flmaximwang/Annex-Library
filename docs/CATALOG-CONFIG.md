@@ -21,7 +21,7 @@ When `config.json` is absent, the service uses the built-in defaults in `annex_l
     "DOI": {
       "bundle": "DOI-{doi}",
       "entry_id": "DOI-{doi}",
-      "encode": { "doi": ["/", "_"] },
+      "encode": { "doi": [["/", "_"], [":", "_"], ["<", "_"], [">", "_"]] },
       "required": ["doi", "title", "source", "url", "published", "captured", "stage", "tags", "authors", "version_type"],
       "format": {
         "published": ["YYYY-MM-dd", "^\\d{4}-\\d{2}$", "^\\d{4}$", "^unknown$"]

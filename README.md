@@ -128,6 +128,11 @@ cp config.example.toml /path/to/Library/config.toml
 annex-lib check --library /path/to/Library
 ```
 
+For a single-format checkout, copy the matching file from
+[`presets/`](presets/) instead (`DOI.toml`, `ISBN.toml`, `Bilibili.toml`, ...).
+Each preset is a complete config that enables one collection and disables the
+others; [`presets/README.md`](presets/README.md) shows how to combine several.
+
 Commit `config.toml` with the Library so rule changes are reviewable. A broken
 file is reported as `invalid_config`; it never falls back silently. Disabled
 collections still search, but new saves and edits in them fail with

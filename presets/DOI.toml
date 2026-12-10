@@ -1,0 +1,33 @@
+# Preset: DOI papers.
+#
+# A complete config.toml that enables the DOI collection (journal DOIs, PubMed
+# IDs and arXiv identifiers) and disables every other collection. Copy it to
+# <Library>/config.toml for a single-format library, or merge the
+# [collections.DOI] table into an existing config (see presets/README.md).
+
+schema = 1
+
+[collections.DOI]
+required = ["title", "source", "url", "published", "captured", "stage", "tags", "authors", "version_type"]
+
+[[collections.DOI.bundles]]
+pattern = '^DOI-(?P<identifier>10\.\d{4,}_.+)$'
+format = "doi"
+decode = { "_" = "/" }
+field = "doi"
+required = ["doi"]
+label = "DOI-<DOI with / encoded as _>"
+
+[[collections.DOI.bundles]]
+pattern = '^PMID-(?P<identifier>\d+)$'
+format = "pmid"
+field = "pmid"
+required = ["pmid"]
+label = "PMID-<digits>"
+
+[[collections.DOI.bundles]]
+pattern = '^arXiv-(?P<identifier>[^/\s]+)$'
+format = "arxiv"
+field = "arxiv_id"
+required = ["arxiv_id"]
+label = "arXiv-<identifier>"

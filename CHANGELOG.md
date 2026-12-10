@@ -14,6 +14,10 @@ set and the `annex-lib` command surface, with their arguments and result shapes.
   enforce it; without the file the built-in rules reproduce the previous layout
   exactly. `config.example.toml` is a ready-to-copy starting point and
   `docs/CATALOG-CONFIG.md` is the reference.
+- **Per-collection presets.** `presets/<Collection>.toml` is a complete
+  single-collection `config.toml` for each built-in collection (`DOI.toml`,
+  `ISBN.toml`, `Bilibili.toml`, ...); `presets/README.md` shows how to combine
+  several.
 - `annex-lib-check` now returns a `config` object describing the loaded rules,
   and reports `invalid_config` for a broken file instead of ignoring it.
 

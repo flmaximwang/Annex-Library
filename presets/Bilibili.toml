@@ -1,0 +1,18 @@
+# Preset: Bilibili videos.
+#
+# A complete config.toml that enables the Bilibili collection and disables
+# every other collection. Copy it to <Library>/config.toml for a single-format
+# library, or merge the [collections.Bilibili] table into an existing config
+# (see presets/README.md).
+
+schema = 1
+
+[collections.Bilibili]
+required = ["title", "source", "url", "published", "captured", "stage", "tags"]
+
+[[collections.Bilibili.bundles]]
+pattern = '^(?P<identifier>[^/\s]+)$'
+format = "video_id"
+field = "video_id"
+required = ["video_id"]
+label = "<platform video id>"

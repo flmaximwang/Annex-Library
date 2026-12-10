@@ -1,0 +1,18 @@
+# Preset: Vimeo videos.
+#
+# A complete config.toml that enables the Vimeo collection and disables every
+# other collection. Copy it to <Library>/config.toml for a single-format
+# library, or merge the [collections.Vimeo] table into an existing config
+# (see presets/README.md).
+
+schema = 1
+
+[collections.Vimeo]
+required = ["title", "source", "url", "published", "captured", "stage", "tags"]
+
+[[collections.Vimeo.bundles]]
+pattern = '^(?P<identifier>[^/\s]+)$'
+format = "video_id"
+field = "video_id"
+required = ["video_id"]
+label = "<platform video id>"

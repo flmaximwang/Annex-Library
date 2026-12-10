@@ -200,6 +200,12 @@ annex-lib check            # should already be ok on a clean checkout
 Then change a pattern or a `required` list and run `annex-lib check` again.
 Keep the file in the Library's Git history so a rule change is reviewable.
 
+For a single-format checkout, copy the matching file from `presets/` instead
+(`DOI.toml`, `ISBN.toml`, `Bilibili.toml`, ...). Each preset is a complete
+config that enables one collection and disables the rest. To accept several
+collections, keep one `schema = 1` and append the `[collections.*]` tables;
+`presets/README.md` has the command.
+
 ## Out of scope (v1)
 
 - Adding a new collection kind (it also needs scanner and index support).

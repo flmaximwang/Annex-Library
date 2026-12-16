@@ -12,7 +12,7 @@ import math
 import os
 import sys
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 # Environment variable names are part of the public interface of the service.
@@ -95,6 +95,34 @@ def normalize_http_path(path: str) -> str:
     return normalized
 
 
+def _normalize_http_host(raw_host: str) -> str:
+    """Normalize an HTTP listen host without changing its meaning.
+
+    ``localhost`` is matched case-insensitively and returned lowercased,
+    bracketed IPv6 literals are unwrapped, and IPv6 zone identifiers or
+    surrounding whitespace are stripped.
+    """
+    host = raw_host.strip()
+    if not host:
+        return host
+    if host.lower() == "localhost":
+        return "localhost"
+    if host.startswith("[") and host.endswith("]"):
+        inner = host[1:-1].strip()
+        nozone = inner.split("%", 1)[0]
+        try:
+            ipaddress.IPv6Address(nozone)
+        except ValueError:
+            pass
+        else:
+            host = nozone
+    elif "%" in host:
+        host = host.split("%", 1)[0]
+    if host.lower() == "localhost":
+        return "localhost"
+    return host
+
+
 def is_loopback_host(host: str) -> bool:
     """Return whether ``host`` names a loopback address."""
     if not isinstance(host, str):
@@ -105,13 +133,34 @@ def is_loopback_host(host: str) -> bool:
     if candidate.lower() == "localhost":
         return True
     if candidate.startswith("[") and candidate.endswith("]"):
-        candidate = candidate[1:-1]
+        inner = candidate[1:-1].strip()
+        nozone = inner.split("%", 1)[0]
+        try:
+            address = ipaddress.IPv6Address(nozone)
+        except ValueError:
+            return False
+        return address == ipaddress.IPv6Address("::1")
     if "%" in candidate:
         candidate = candidate.split("%", 1)[0]
     try:
-        return ipaddress.ip_address(candidate).is_loopback
+        address = ipaddress.ip_address(candidate)
     except ValueError:
         return False
+    if isinstance(address, ipaddress.IPv6Address):
+        return address == ipaddress.IPv6Address("::1")
+    return address.is_loopback
+
+
+def _validate_token(token: str, *, source: str) -> str:
+    """Validate a Bearer token without ever echoing its value."""
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError(f"{source} must not be empty")
+    if any(not (0x21 <= ord(character) <= 0x7E) for character in token):
+        raise ValueError(
+            f"{source} must contain only printable ASCII characters without "
+            "whitespace or control characters"
+        )
+    return token
 
 
 def load_token_file(path: str | os.PathLike[str]) -> str:
@@ -122,7 +171,7 @@ def load_token_file(path: str | os.PathLike[str]) -> str:
     token = token_path.read_text(encoding="utf-8").strip()
     if not token:
         raise ValueError(f"Token file is empty: {token_path}")
-    return token
+    return _validate_token(token, source=f"Token file {token_path}")
 
 
 @dataclass(frozen=True)
@@ -130,7 +179,7 @@ class HttpConfig:
     host: str = DEFAULT_HTTP_HOST
     port: int = DEFAULT_HTTP_PORT
     path: str = DEFAULT_HTTP_PATH
-    token: str | None = None
+    token: str | None = field(default=None, repr=False)
     allow_remote_no_auth: bool = False
     stateless: bool = False
     json_response: bool = False
@@ -158,20 +207,15 @@ class HttpConfig:
             stripped = token.strip()
             if not stripped:
                 raise ValueError("HTTP token must not be empty")
-            resolved_token = stripped
+            resolved_token = _validate_token(stripped, source="HTTP token")
         else:
-            resolved_token = os.environ.get(ENV_TOKEN, "").strip() or None
+            env_token = os.environ.get(ENV_TOKEN, "").strip()
+            resolved_token = (
+                _validate_token(env_token, source="HTTP token") if env_token else None
+            )
 
         raw_host = host if host is not None else (os.environ.get(ENV_HOST) or DEFAULT_HTTP_HOST)
-        resolved_host = raw_host.strip()
-        if resolved_host.startswith("[") and resolved_host.endswith("]"):
-            inner = resolved_host[1:-1]
-            try:
-                ipaddress.IPv6Address(inner)
-            except ValueError:
-                pass
-            else:
-                resolved_host = inner
+        resolved_host = _normalize_http_host(raw_host)
 
         if port is not None:
             resolved_port = port
@@ -240,10 +284,8 @@ class HttpConfig:
                 f"HTTP port must be an integer between 1 and 65535: {self.port!r}"
             )
         normalize_http_path(self.path)
-        if self.token is not None and (
-            not isinstance(self.token, str) or not self.token.strip()
-        ):
-            raise ValueError("HTTP token must not be empty")
+        if self.token is not None:
+            _validate_token(self.token, source="HTTP token")
         if self.session_idle_timeout is not None:
             timeout = self.session_idle_timeout
             if (

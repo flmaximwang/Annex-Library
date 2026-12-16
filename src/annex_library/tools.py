@@ -113,6 +113,8 @@ def annex_lib_search(
         works, summary = search(index, query)
         revision = index.meta("library_revision")
         built_at = index.meta("built_at")
+    with manager._lock:
+        generation = manager.state.generation
     elapsed_ms = (time.perf_counter() - started) * 1000
 
     if include_local_status and include_attachments:
@@ -150,7 +152,7 @@ def annex_lib_search(
         "limit": summary["limit"],
         "works": [work.as_dict() for work in works],
         "index": {
-            "generation": manager.state.generation,
+            "generation": generation,
             "library_revision": revision,
             "built_at": built_at,
             "local_status": "requested" if include_local_status else "not requested",

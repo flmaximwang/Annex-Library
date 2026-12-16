@@ -32,6 +32,7 @@ class IndexManager:
     _stop: threading.Event = field(default_factory=threading.Event)
     _lock: threading.RLock = field(default_factory=threading.RLock)
     _signatures: dict[str, tuple] = field(default_factory=dict)
+    _health: tuple[bool, str | None] = field(default=(False, None), init=False)
 
     def start(self) -> None:
         self.refresh_now()
@@ -52,6 +53,7 @@ class IndexManager:
             except Exception as exc:
                 with self._lock:
                     self.state.last_error = f"{type(exc).__name__}: {exc}"
+                    self._health = (self.state.stats is not None, self.state.last_error)
 
     def refresh_now(self, *, force: bool = False) -> bool:
         """Refresh changed bundles, or rebuild the entire index when forced.
@@ -91,6 +93,7 @@ class IndexManager:
                             self.state.generation += 1
                             self.state.stats = adopted
                             self.state.last_error = None
+                            self._health = (True, None)
                             return False
                     if force or config_changed or not existing or not self.index.exists():
                         stats = self.index._build(
@@ -106,28 +109,33 @@ class IndexManager:
                 self.state.build_count += 1
                 self.state.stats = stats
                 self.state.last_error = None
+                self._health = (True, None)
                 return True
             except Exception as exc:
                 self.state.last_error = f"{type(exc).__name__}: {exc}"
+                self._health = (self.state.stats is not None, self.state.last_error)
                 raise
             finally:
                 self.state.rebuilding = False
 
     def ensure_fresh(self) -> bool:
-        if self.state.stats is None or not self.index.exists():
+        with self._lock:
+            stats = self.state.stats
+            watch = self.watch
+            thread = self._thread
+            checked_at = self.state.checked_at
+        if stats is None or not self.index.exists():
             return self.refresh_now()
         # Serve the published snapshot while the watchdog scans for changes.
-        if self.watch and self._thread is not None:
+        if watch and thread is not None:
             return False
-        if time.monotonic() - self.state.checked_at >= self.check_interval:
+        if time.monotonic() - checked_at >= self.check_interval:
             return self.refresh_now()
         return False
 
     def health_snapshot(self) -> tuple[bool, str | None]:
-        """Return a fast readiness snapshot without touching the catalog files."""
-        with self._lock:
-            ready = self.state.stats is not None and self.index.exists()
-            return ready, self.state.last_error
+        """Return a lock-free readiness snapshot without touching the catalog."""
+        return self._health
 
     def is_stale(self) -> bool:
         try:

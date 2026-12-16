@@ -9,13 +9,16 @@ description = "MCP server and CLI over one Annex Library checkout"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-  "mcp>=2.0,<3",
+  "anyio>=4.9",
+  "mcp>=2.3,<3",
   "pypdf>=5.0",
   "PyYAML>=6.0",
+  "starlette>=0.27",
+  "uvicorn>=0.31.1",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "httpx2>=2.10"]
 
 [project.scripts]
 annex-library-mcp = "annex_library.server:main"

@@ -142,9 +142,15 @@ curl -s http://127.0.0.1:8765/status
 curl -s -H "Authorization: Bearer $ANNEX_LIBRARY_TOKEN" http://127.0.0.1:8765/status
 ```
 
-`GET /health` is unauthenticated and does not scan the catalog on disk;
-`GET /status` returns the same status document as `annex-lib status` and is
-protected by the Bearer token when one is configured.
+`GET /health` is unauthenticated and does not scan the catalog on disk. It
+returns HTTP `200` with `status: "ok"` when the index is ready and HTTP `503`
+with `status: "degraded"` when it is not, reporting `ready` and `has_error`;
+the raw `last_error` text stays on `/status`. `GET /status` returns the warm
+server's current status snapshot (`status_payload`) without forcing a freshness
+check and is protected by the Bearer token when one is configured, whereas
+`annex-lib status` performs an on-demand freshness check and prints the same
+document shape. Bearer tokens must be printable ASCII without whitespace
+(`0x21..0x7E`).
 
 The main options are `--transport {stdio,http,streamable-http}` /
 `ANNEX_LIBRARY_TRANSPORT` (default `stdio`; `http` is an alias for
@@ -249,7 +255,10 @@ per-case sample sizes in
 A new process adopts an existing index when its snapshot digest matches instead
 of rebuilding it, which is why a warm run is cheaper than the build. A missing
 or stale index still costs one full build (about 1.0–1.15 s of build work plus
-startup). Expect different numbers on another machine or Library.
+startup). Expect different numbers on another machine or Library. These figures
+were measured on v0.3.0; v0.5.0 made `mcp` and the HTTP stack lazy imports that
+load only when running the MCP server or HTTP transport, so `annex-lib` one-shot
+CLI invocations no longer import them.
 
 ## Versions
 

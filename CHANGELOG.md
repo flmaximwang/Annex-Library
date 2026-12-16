@@ -28,19 +28,28 @@ deployment recipes for macOS `launchd` and Linux `systemd`.
   `--session-idle-timeout` (default `1800.0` seconds; `<= 0` disables idle
   expiry).
 - **`/health` and `/status` endpoints.** `GET /health` is a lightweight
-  unauthenticated liveness/readiness JSON check (`status`, `service`, `version`,
-  `transport`, `ready`, `last_error`) that does not scan the catalog on disk.
-  `GET /status` returns the index status document (`status_payload`, the same
-  fields as `--status` / `annex-lib status`) and is protected by Bearer
-  authentication when a token is configured.
+  unauthenticated liveness/readiness JSON check (`status` of `"ok"` or
+  `"degraded"`, `service`, `version`, `transport`, `ready`, `has_error`) that
+  does not scan the catalog on disk; it returns HTTP `200` when ready and HTTP
+  `503` when not ready, keeping the raw `last_error` detail on authenticated
+  `GET /status`. `GET /status` returns the warm server's current index status
+  snapshot (`status_payload`, the same fields as `--status` / `annex-lib status`;
+  it does not force a freshness check, whereas `annex-lib status` performs an
+  on-demand check) and is protected by Bearer authentication when a token is
+  configured.
 - **Bearer token authentication and non-loopback safety check.** `--token`,
   `--token-file` (UTF-8 file with the token, `chmod 600`, overrides
   `ANNEX_LIBRARY_TOKEN`, mutually exclusive with `--token`, keeps the secret out
   of process argv), and `ANNEX_LIBRARY_TOKEN` protect `/mcp` and `/status` with
-  `Authorization: Bearer <token>`. Binding a non-loopback host without a token
-  is refused with exit code 2 unless `--allow-remote-no-auth` is explicitly
-  passed and prints a warning. The default loopback bind keeps the `mcp` SDK's
-  DNS rebinding protection for `127.0.0.1`, `localhost`, and `::1`.
+  `Authorization: Bearer <token>`. Tokens must be non-empty printable ASCII
+  without whitespace or control characters (`0x21..0x7E`) and are redacted from
+  error messages and `HttpConfig` representations. Binding a non-loopback host
+  without a token is refused with exit code 2 unless `--allow-remote-no-auth`
+  is explicitly passed and prints a warning. Loopback binds enforce explicit
+  DNS-rebinding Host/Origin protection for all loopback host variants
+  (`127.0.0.0/8`, `localhost`, and `::1` / `[::1]`) across `/mcp`, `/health`,
+  and `/status`, rejecting invalid `Host` headers (`421`) and `Origin` headers
+  (`403`).
 - **Stateful and stateless session options.** Stateful MCP sessions are the
   default with a configurable `--session-idle-timeout` (default `1800.0`
   seconds); `--stateless` opts into stateless mode, useful across service
@@ -54,12 +63,21 @@ deployment recipes for macOS `launchd` and Linux `systemd`.
 
 ### Changed
 
-- **Lazy import preservation for `annex-lib` CLI.** The CLI no longer imports
-  the MCP server stack (`mcp`) at startup, keeping the measured one-shot CLI
-  latency instead of adding HTTP transport dependencies to every invocation.
+- **Lazy import preservation for `annex-lib` CLI.** `mcp` and the HTTP stack
+  (`starlette`, `uvicorn`) are only loaded when running the MCP server or HTTP
+  transport, so one-shot `annex-lib` CLI invocations do not pay their import
+  cost or add transport dependencies to every invocation.
 - **Thread-safety hardening.** `Index.meta()`, `IndexManager.is_stale()`, and
   `IndexManager.describe()` guard shared SQLite and refresh state so concurrent
   HTTP handler threads and the refresh watchdog cannot race each other.
+  `GET /health` reads an atomically updated readiness tuple without blocking on
+  the manager lock, writes acquire the cross-process lock before the manager
+  lock to keep the lock order acyclic, and lazy index connection creation is
+  guarded by the connection lock.
+- **Graceful shutdown and startup logging.** The HTTP server's `SIGTERM` and
+  `SIGINT` handlers stop Uvicorn and return normally, so the refresh manager is
+  stopped and the process exits with status `0`; the `listening on` message is
+  printed only after the bind succeeds.
 - `README.md` describes persistent HTTP mode alongside the existing stdio MCP
   setup.
 

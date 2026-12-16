@@ -53,6 +53,10 @@ to ~0.77 s; the stale and build cases stayed at roughly one rebuild (~1.5 s).
 
 - ~0.56 s: interpreter start plus imports. `import annex_library.cli` pulls in
   `mcp` (357 ms) through `annex_library.server`; a bare interpreter is 0.01 s.
+  These 2026-12-09 measurements were taken on v0.3.0; v0.5.0 made `mcp` and the
+  HTTP imports lazy in `server.py`, loading them only when running the MCP
+  server or HTTP transport, so current CLI startup no longer pays that cost
+  (the figures above were not re-measured).
 - ~0.15–0.18 s: the freshness check (`catalog_snapshot` over 5,240 tracked files;
   `head_revision` is ~9 ms).
 - The rest: the query itself, plus for `status` a second snapshot inside

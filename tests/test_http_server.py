@@ -13,10 +13,10 @@ import contextlib
 import json
 import os
 import re
-import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -130,9 +130,26 @@ async def _live_http_server(
     session_idle_timeout: float | None = DEFAULT_SESSION_IDLE_TIMEOUT,
 ) -> AsyncIterator[LiveServer]:
     """Run a real uvicorn.Server in-process on an ephemeral loopback port."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    bind_host = host
+    if host.startswith("[") and host.endswith("]"):
+        bind_host = host[1:-1]
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind((host, 0))
+    connect_host = host
+    try:
+        sock.bind((bind_host, 0))
+    except OSError:
+        # macOS only configures 127.0.0.1 on lo0, not the rest of 127/8.
+        if not (family == socket.AF_INET and bind_host.startswith("127.") and bind_host != "127.0.0.1"):
+            sock.close()
+            raise
+        sock.close()
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        bind_host = "127.0.0.1"
+        connect_host = "127.0.0.1"
+        sock.bind((bind_host, 0))
     sock.listen(128)
     port = int(sock.getsockname()[1])
     config = HttpConfig(
@@ -147,7 +164,7 @@ async def _live_http_server(
     config.check()
     app = build_http_app(build_server(manager), manager, config)
     uv_server = uvicorn.Server(
-        uvicorn.Config(app, host=host, port=port, log_level="warning")
+        uvicorn.Config(app, host=bind_host, port=port, log_level="warning")
     )
     server_task = asyncio.create_task(uv_server.serve(sockets=[sock]))
     try:
@@ -159,7 +176,10 @@ async def _live_http_server(
             if time.monotonic() >= deadline:
                 raise TimeoutError("uvicorn server did not start within 15s")
             await asyncio.sleep(0.01)
-        live = LiveServer(base_url=f"http://{host}:{port}", port=port, config=config)
+        url_host = connect_host
+        if ":" in url_host and not url_host.startswith("["):
+            url_host = f"[{url_host}]"
+        live = LiveServer(base_url=f"http://{url_host}:{port}", port=port, config=config)
         yield live
     finally:
         uv_server.should_exit = True
@@ -219,11 +239,22 @@ def _git(root: Path, *args: str) -> str:
 
 
 class _FakeUvicornServer:
-    def __init__(self, config: Any) -> None:
+    def __init__(
+        self,
+        config: Any,
+        *,
+        startup_warning: str | None = None,
+        startup_message: str | None = None,
+    ) -> None:
         self.config = config
+        self.startup_warning = startup_warning
+        self.startup_message = startup_message
 
     async def serve(self) -> None:
-        return None
+        if self.startup_warning:
+            print(self.startup_warning, file=sys.stderr)
+        if self.startup_message:
+            print(self.startup_message, file=sys.stderr)
 
 
 def _selfhosted_metadata(title: str, url: str) -> dict[str, Any]:
@@ -401,13 +432,56 @@ def test_token_file_strips_whitespace_and_overrides_env_token(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     token_file = tmp_path / "token.txt"
-    token_file.write_text("\n  file-tökén-秘密  \n\n", encoding="utf-8")
+    token_file.write_text("\n  file-token-7f3a  \n\n", encoding="utf-8")
     monkeypatch.setenv(ENV_TOKEN, "env-token")
 
-    assert load_token_file(token_file) == "file-tökén-秘密"
+    assert load_token_file(token_file) == "file-token-7f3a"
     config = HttpConfig.from_env(token_file=token_file)
-    assert config.token == "file-tökén-秘密"
+    assert config.token == "file-token-7f3a"
     assert config.check() is None
+    assert "file-token-7f3a" not in repr(config)
+    assert "file-token-7f3a" not in str(config)
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        "tökén",
+        "token with space",
+        "line\nbreak",
+        "tab\tseparator",
+        "control\x01char",
+        "trailing\x7fdel",
+    ],
+)
+def test_printable_ascii_token_validation_rejects_invalid_values(
+    bad_token: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    with pytest.raises(ValueError, match="printable ASCII") as flag_error:
+        HttpConfig.from_env(token=bad_token)
+    assert bad_token not in str(flag_error.value)
+
+    with pytest.raises(ValueError, match="printable ASCII") as check_error:
+        HttpConfig(token=bad_token).check()
+    assert bad_token not in str(check_error.value)
+
+    monkeypatch.setenv(ENV_TOKEN, bad_token)
+    with pytest.raises(ValueError, match="printable ASCII") as env_error:
+        HttpConfig.from_env()
+    assert bad_token not in str(env_error.value)
+
+    token_file = tmp_path / "bad-token.txt"
+    token_file.write_text(f"  {bad_token}  \n", encoding="utf-8")
+    with pytest.raises(ValueError, match="printable ASCII") as file_error:
+        HttpConfig.from_env(token_file=token_file)
+    assert bad_token not in str(file_error.value)
+
+
+def test_http_config_repr_redacts_token() -> None:
+    config = HttpConfig.from_env(token="super-secret-token-xyz")
+    assert config.token == "super-secret-token-xyz"
+    assert "super-secret-token-xyz" not in repr(config)
+    assert "super-secret-token-xyz" not in str(config)
 
 
 def test_token_file_missing_or_empty_rejected(tmp_path: Path) -> None:
@@ -446,6 +520,8 @@ def test_token_and_token_file_are_mutually_exclusive(tmp_path: Path) -> None:
         ("empty-file", "Token file is empty"),
         ("both-sources", "Cannot combine --token and --token-file"),
         ("blank-token", "HTTP token must not be empty"),
+        ("non-ascii-token", "printable ASCII"),
+        ("space-token", "printable ASCII"),
     ],
 )
 def test_server_main_token_errors_exit_2(
@@ -463,6 +539,7 @@ def test_server_main_token_errors_exit_2(
         "--index",
         str(tmp_path / "index.sqlite3"),
     ]
+    secret = "sensitive-token-value"
     if case == "missing-file":
         argv += ["--token-file", str(tmp_path / "missing-token")]
     elif case == "empty-file":
@@ -473,6 +550,10 @@ def test_server_main_token_errors_exit_2(
         token_file = tmp_path / "token.txt"
         token_file.write_text("token\n", encoding="utf-8")
         argv += ["--token-file", str(token_file), "--token", "other"]
+    elif case == "non-ascii-token":
+        argv += ["--token", f"{secret}-tökén"]
+    elif case == "space-token":
+        argv += ["--token", f"{secret} with space"]
     else:
         argv += ["--token", ""]
 
@@ -482,6 +563,7 @@ def test_server_main_token_errors_exit_2(
     assert captured.out == ""
     assert "error:" in captured.err
     assert expected_error in captured.err
+    assert secret not in captured.err
     assert "Traceback" not in captured.err
 
 
@@ -544,17 +626,47 @@ def test_http_path_env_and_reserved_collisions(monkeypatch: pytest.MonkeyPatch) 
             HttpConfig(path=reserved).check()
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "LOCALHOST", "::1", "[::1]", " 127.0.0.1 "])
+@pytest.mark.parametrize(
+    "host",
+    [
+        "127.0.0.1",
+        "127.0.0.2",
+        "127.1.2.3",
+        "localhost",
+        "LOCALHOST",
+        "::1",
+        "[::1]",
+        " 127.0.0.1 ",
+    ],
+)
 def test_is_loopback_host_accepts_loopback(host: str) -> None:
     assert is_loopback_host(host) is True
 
 
 @pytest.mark.parametrize(
     "host",
-    ["0.0.0.0", "::", "192.168.1.10", "100.64.0.1", "example.com", "", "   ", "not-an-ip"],
+    [
+        "0.0.0.0",
+        "::",
+        "192.168.1.10",
+        "100.64.0.1",
+        "example.com",
+        "",
+        "   ",
+        "not-an-ip",
+        "[127.0.0.1]",
+        "::ffff:127.0.0.1",
+        "[::ffff:127.0.0.1]",
+        "localhost.localdomain",
+    ],
 )
 def test_is_loopback_host_rejects_non_loopback(host: str) -> None:
     assert is_loopback_host(host) is False
+
+
+def test_is_loopback_host_rejects_invalid_bracketed_ipv4_and_mapped_ipv6() -> None:
+    assert is_loopback_host("[127.0.0.1]") is False
+    assert is_loopback_host("::ffff:127.0.0.1") is False
 
 
 def test_is_loopback_host_rejects_non_strings() -> None:
@@ -573,6 +685,53 @@ def test_from_env_unwraps_bracketed_ipv6_host() -> None:
     assert config.host == "::1"
     assert config.check() is None
     assert http_server_module._listening_url(config) == "http://[::1]:8765/mcp"
+
+
+def test_from_env_normalizes_loopback_host_variants() -> None:
+    assert HttpConfig.from_env(host="LOCALHOST").host == "localhost"
+    assert HttpConfig.from_env(host="LocalHost").host == "localhost"
+    assert HttpConfig.from_env(host="[::1%lo0]").host == "::1"
+    assert HttpConfig.from_env(host=" ::1%lo0 ").host == "::1"
+    assert HttpConfig.from_env(host=" 127.0.0.1 ").host == "127.0.0.1"
+    assert HttpConfig.from_env(host="[127.0.0.1]").host == "[127.0.0.1]"
+    assert is_loopback_host(HttpConfig.from_env(host="[127.0.0.1]").host) is False
+
+
+@pytest.mark.parametrize(
+    ("host", "expected_host", "expected_origin"),
+    [
+        ("127.0.0.2", "127.0.0.2", "http://127.0.0.2"),
+        ("LOCALHOST", "localhost", "http://localhost"),
+        ("[::1]", "[::1]", "http://[::1]"),
+    ],
+)
+def test_loopback_transport_security_covers_host_variants(
+    host: str, expected_host: str, expected_origin: str
+) -> None:
+    settings = http_server_module._loopback_transport_security(host)
+    assert settings.enable_dns_rebinding_protection is True
+    for required in (
+        "127.0.0.1:*",
+        "127.0.0.1",
+        "localhost:*",
+        "localhost",
+        "[::1]:*",
+        "[::1]",
+        f"{expected_host}:*",
+        expected_host,
+    ):
+        assert required in settings.allowed_hosts
+    for required in (
+        "http://127.0.0.1:*",
+        "http://127.0.0.1",
+        "http://localhost:*",
+        "http://localhost",
+        "http://[::1]:*",
+        "http://[::1]",
+        f"{expected_origin}:*",
+        expected_origin,
+    ):
+        assert required in settings.allowed_origins
 
 
 def test_http_config_check_rejects_empty_host_and_whitespace_token() -> None:
@@ -703,7 +862,7 @@ def test_non_loopback_without_auth_emits_warning_to_stderr(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(http_server_module.uvicorn, "Server", _FakeUvicornServer)
+    monkeypatch.setattr(http_server_module, "_GracefulUvicornServer", _FakeUvicornServer)
     config = HttpConfig(host="0.0.0.0", port=DEFAULT_HTTP_PORT, allow_remote_no_auth=True)
     server = build_server(manager)
     if entrypoint == "async":
@@ -722,7 +881,7 @@ def test_loopback_without_auth_does_not_emit_warning(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setattr(http_server_module.uvicorn, "Server", _FakeUvicornServer)
+    monkeypatch.setattr(http_server_module, "_GracefulUvicornServer", _FakeUvicornServer)
     config = HttpConfig(host="127.0.0.1", port=DEFAULT_HTTP_PORT)
     asyncio.run(run_http_server_async(build_server(manager), manager, config))
     err = capsys.readouterr().err
@@ -929,11 +1088,12 @@ def test_cli_session_idle_timeout_non_positive_disables_timeout(
 # --------------------------------------------------------------------------- #
 
 
-def test_cli_and_server_imports_do_not_load_uvicorn_or_starlette() -> None:
+def test_cli_import_does_not_load_mcp_uvicorn_or_starlette() -> None:
     script = (
         "import json, sys\n"
-        "import annex_library.cli, annex_library.server\n"
+        "import annex_library.cli\n"
         "print(json.dumps({\n"
+        "    'mcp': 'mcp' in sys.modules,\n"
         "    'uvicorn': 'uvicorn' in sys.modules,\n"
         "    'starlette': 'starlette' in sys.modules,\n"
         "    'file': annex_library.__file__,\n"
@@ -949,9 +1109,31 @@ def test_cli_and_server_imports_do_not_load_uvicorn_or_starlette() -> None:
     )
     assert completed.returncode == 0, completed.stderr
     data = json.loads(completed.stdout)
+    assert data["mcp"] is False
     assert data["uvicorn"] is False
     assert data["starlette"] is False
     assert Path(data["file"]).resolve().is_relative_to(SRC.resolve())
+
+
+def test_build_http_app_and_run_validate_config(
+    manager: IndexManager, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bad_config = HttpConfig(host="0.0.0.0", port=DEFAULT_HTTP_PORT)
+    with pytest.raises(ValueError, match="Refusing to bind non-loopback host"):
+        build_http_app(build_server(manager), manager, bad_config)
+
+    called = {"serve": False}
+
+    class FailingServer(_FakeUvicornServer):
+        async def serve(self) -> None:
+            called["serve"] = True
+
+    monkeypatch.setattr(http_server_module, "_GracefulUvicornServer", FailingServer)
+    with pytest.raises(ValueError, match="Refusing to bind non-loopback host"):
+        asyncio.run(
+            run_http_server_async(build_server(manager), manager, bad_config)
+        )
+    assert called["serve"] is False
 
 
 # --------------------------------------------------------------------------- #
@@ -973,7 +1155,7 @@ def test_live_health_and_status_endpoints(manager: IndexManager) -> None:
                     "version": EXPECTED_VERSION,
                     "transport": "streamable-http",
                     "ready": True,
-                    "last_error": None,
+                    "has_error": False,
                 }
                 assert health_payload["version"] == __version__
 
@@ -987,6 +1169,48 @@ def test_live_health_and_status_endpoints(manager: IndexManager) -> None:
                 assert payload["last_error"] is None
 
     asyncio.run(scenario())
+
+
+def test_live_health_returns_503_when_degraded_and_redacts_error(
+    fixture_library: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manager = IndexManager(
+        index=Index(tmp_path / "index.sqlite3", fixture_library), watch=False
+    )
+
+    def failing_snapshot(root: Path, *args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("secret/path error")
+
+    monkeypatch.setattr(refresh_module, "catalog_snapshot", failing_snapshot)
+    with pytest.raises(RuntimeError, match="secret/path error"):
+        manager.refresh_now()
+    assert manager.state.stats is None
+    assert manager.state.last_error == "RuntimeError: secret/path error"
+
+    async def scenario() -> None:
+        async with _live_http_server(manager) as live:
+            async with httpx2.AsyncClient(trust_env=False, timeout=10.0) as client:
+                health = await client.get(live.url("/health"))
+                assert health.status_code == 503
+                payload = health.json()
+                assert payload == {
+                    "status": "degraded",
+                    "service": "annex-library",
+                    "version": EXPECTED_VERSION,
+                    "transport": "streamable-http",
+                    "ready": False,
+                    "has_error": True,
+                }
+                assert "secret/path error" not in health.text
+
+                status = await client.get(live.url("/status"))
+                assert status.status_code == 200
+                assert status.json()["last_error"] == "RuntimeError: secret/path error"
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        manager.stop()
 
 
 def test_live_health_does_not_scan_catalog(
@@ -1013,7 +1237,7 @@ def test_live_health_does_not_scan_catalog(
                 health = await client.get(live.url("/health"))
                 assert health.status_code == 200
                 assert health.json()["ready"] is True
-                assert health.json()["last_error"] is None
+                assert health.json()["has_error"] is False
                 assert counts == {"snapshot": 0, "head": 0}
 
                 # The spies do fire for /status, which legitimately scans the catalog.
@@ -1022,6 +1246,81 @@ def test_live_health_does_not_scan_catalog(
                 assert status.json()["stale"] is False
                 assert counts["snapshot"] >= 1
                 assert counts["head"] >= 1
+
+    asyncio.run(scenario())
+
+
+def test_live_health_does_not_block_while_manager_lock_is_held(
+    manager: IndexManager,
+) -> None:
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def hold_manager_lock() -> None:
+        with manager._lock:
+            acquired.set()
+            release.wait(timeout=10.0)
+
+    holder = threading.Thread(target=hold_manager_lock, daemon=True)
+    holder.start()
+    try:
+        assert acquired.wait(timeout=2.0)
+
+        async def scenario() -> None:
+            async with _live_http_server(manager) as live:
+                async with httpx2.AsyncClient(trust_env=False, timeout=2.0) as client:
+                    started = time.monotonic()
+                    response = await client.get(live.url("/health"))
+                    elapsed = time.monotonic() - started
+                    assert response.status_code == 200
+                    assert response.json()["ready"] is True
+                    assert response.json()["has_error"] is False
+                    assert elapsed < 0.5
+
+        asyncio.run(scenario())
+    finally:
+        release.set()
+        holder.join(timeout=5.0)
+
+
+@pytest.mark.parametrize(
+    ("host", "portless_host"),
+    [
+        ("127.0.0.1", "127.0.0.1"),
+        ("LOCALHOST", "localhost"),
+        ("127.0.0.2", "127.0.0.2"),
+        ("[::1]", "[::1]"),
+    ],
+)
+def test_live_dns_rebinding_protection_rejects_evil_host_and_origin_on_all_routes(
+    host: str, portless_host: str, manager: IndexManager
+) -> None:
+    async def scenario() -> None:
+        async with _live_http_server(manager, host=host) as live:
+            async with httpx2.AsyncClient(trust_env=False, timeout=10.0) as client:
+                for path in ("/health", "/status", "/mcp"):
+                    bad_host = await client.get(
+                        live.url(path), headers={"Host": "evil.example"}
+                    )
+                    assert bad_host.status_code == 421, (path, bad_host.text)
+                    assert "Invalid Host header" in bad_host.text
+
+                    bad_origin = await client.get(
+                        live.url(path),
+                        headers={"Origin": "http://evil.example"},
+                    )
+                    assert bad_origin.status_code == 403, (path, bad_origin.text)
+                    assert "Invalid Origin header" in bad_origin.text
+
+                portless = await client.get(
+                    live.url("/health"), headers={"Host": portless_host}
+                )
+                assert portless.status_code == 200
+
+                good_origin = await client.get(
+                    live.url("/health"), headers={"Origin": "http://localhost:3000"}
+                )
+                assert good_origin.status_code == 200
 
     asyncio.run(scenario())
 
@@ -1090,17 +1389,25 @@ def test_live_bearer_token_protects_status_and_mcp_but_not_health(
                 assert health.status_code == 200
                 assert health.json()["status"] == "ok"
                 assert health.json()["ready"] is True
-                assert health.json()["last_error"] is None
+                assert health.json()["has_error"] is False
 
-                bad_headers: list[dict[str, str]] = [
+                bad_headers: list[Any] = [
                     {},
                     {"Authorization": "Bearer wrong-token"},
                     {"Authorization": "Basic dXNlcjpwYXNz"},
                     {"Authorization": "Bearer"},
+                    {"Authorization": f"Bearer {token} extra"},
+                    {"Authorization": f"Bearer  {token}  extra"},
+                    [
+                        ("Authorization", f"Bearer {token}"),
+                        ("Authorization", f"Bearer {token}"),
+                    ],
                 ]
                 for headers in bad_headers:
                     status = await client.get(live.url("/status"), headers=headers)
                     _assert_unauthorized(status)
+                    delete = await client.delete(live.url("/mcp"), headers=headers)
+                    _assert_unauthorized(delete)
                     post = await client.post(
                         live.url("/mcp"),
                         headers=headers,
@@ -1108,12 +1415,13 @@ def test_live_bearer_token_protects_status_and_mcp_but_not_health(
                     )
                     _assert_unauthorized(post)
 
-                authorized = {"Authorization": f"Bearer {token}"}
-                status = await client.get(live.url("/status"), headers=authorized)
-                assert status.status_code == 200
-                assert status.json()["version"] == EXPECTED_VERSION
-                assert status.json()["entries"] > 0
-                assert status.json()["stale"] is False
+                for scheme in ("Bearer", "bearer", "BEARER"):
+                    authorized = {"Authorization": f"{scheme} {token}"}
+                    status = await client.get(live.url("/status"), headers=authorized)
+                    assert status.status_code == 200
+                    assert status.json()["version"] == EXPECTED_VERSION
+                    assert status.json()["entries"] > 0
+                    assert status.json()["stale"] is False
 
             async with _mcp_session(live, headers={"Authorization": f"Bearer {token}"}) as (
                 session,
@@ -1127,6 +1435,49 @@ def test_live_bearer_token_protects_status_and_mcp_but_not_health(
                 assert payload["total_works"] == 1
 
     asyncio.run(scenario())
+
+
+def test_bearer_auth_rejects_duplicate_and_malformed_headers_directly() -> None:
+    seen: list[dict[str, Any]] = []
+
+    async def app(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        seen.append(scope)
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    middleware = http_server_module._BearerAuthMiddleware(app, "direct-token-7a1")
+
+    def run(headers: list[tuple[bytes, bytes]]) -> list[tuple[int, Any]]:
+        sent: list[tuple[int, Any]] = []
+
+        async def send(message: Any) -> None:
+            if message["type"] == "http.response.start":
+                sent.append((message["status"], message))
+
+        async def receive() -> dict[str, Any]:
+            return {"type": "http.disconnect"}
+
+        scope = {
+            "type": "http",
+            "path": "/mcp",
+            "headers": headers,
+        }
+        asyncio.run(middleware(scope, receive, send))
+        return sent
+
+    assert run([(b"authorization", b"Bearer direct-token-7a1")])[0][0] == 200
+    assert run(
+        [
+            (b"authorization", b"Bearer direct-token-7a1"),
+            (b"authorization", b"Bearer direct-token-7a1"),
+        ]
+    )[0][0] == 401
+    assert run([(b"authorization", b"bearer direct-token-7a1")])[0][0] == 200
+    assert run([(b"authorization", b"Bearer direct-token-7a1 extra")])[0][0] == 401
+    assert run([(b"authorization", b"Bearer")])[0][0] == 401
+    assert run([(b"authorization", b"Basic ZGlyZWN0LXRva2Vu")])[0][0] == 401
+    assert run([(b"authorization", b"Bearer t\xf6ken")])[0][0] == 401
+    assert len(seen) == 2
 
 
 # --------------------------------------------------------------------------- #
@@ -1218,14 +1569,14 @@ def test_live_concurrent_searches_scratch_and_status_health(manager: IndexManage
             for payload in healths:
                 assert payload["status"] == "ok"
                 assert payload["ready"] is True
-                assert payload["last_error"] is None
+                assert payload["has_error"] is False
             assert manager.state.last_error is None
 
             async with httpx2.AsyncClient(trust_env=False, timeout=15.0) as client:
                 final_health = await client.get(live.url("/health"))
                 assert final_health.status_code == 200
                 assert final_health.json()["ready"] is True
-                assert final_health.json()["last_error"] is None
+                assert final_health.json()["has_error"] is False
 
     asyncio.run(scenario())
 
@@ -1319,6 +1670,92 @@ def test_live_concurrent_saves_serialize_and_become_searchable(tmp_path: Path) -
         manager.stop()
 
 
+def test_live_watch_concurrent_writes_reads_status_and_health(tmp_path: Path) -> None:
+    root = build_fixture(tmp_path / "Library")
+    manager = IndexManager(
+        Index(tmp_path / "watch-index.sqlite3", root), poll_interval=0.1, watch=True
+    )
+    manager.start()
+    entries = [
+        (
+            f"watch-concurrent-{index}",
+            _selfhosted_metadata(
+                f"Watch Concurrent {index}",
+                f"https://example.org/watch-{index}",
+            ),
+        )
+        for index in range(2)
+    ]
+    try:
+        async def scenario() -> None:
+            async with _live_http_server(manager) as live:
+                async def save_task(
+                    request_id: str, metadata: dict[str, Any]
+                ) -> dict[str, Any]:
+                    async with _mcp_session(live) as (session, _init):
+                        return await _call_tool(
+                            session,
+                            "annex-lib-save",
+                            {"metadata": metadata, "request_id": request_id},
+                        )
+
+                async def search_task() -> dict[str, Any]:
+                    async with _mcp_session(live) as (session, _init):
+                        return await _call_tool(session, "annex-lib-search", {"title": "heme"})
+
+                async def status_task() -> dict[str, Any]:
+                    async with httpx2.AsyncClient(trust_env=False, timeout=20.0) as client:
+                        response = await client.get(live.url("/status"))
+                        assert response.status_code == 200
+                        return response.json()
+
+                async def health_task() -> tuple[int, dict[str, Any]]:
+                    async with httpx2.AsyncClient(trust_env=False, timeout=20.0) as client:
+                        response = await client.get(live.url("/health"))
+                        return response.status_code, response.json()
+
+                results = await asyncio.wait_for(
+                    asyncio.gather(
+                        *(save_task(request_id, metadata) for request_id, metadata in entries),
+                        *(search_task() for _ in range(3)),
+                        *(status_task() for _ in range(3)),
+                        *(health_task() for _ in range(5)),
+                    ),
+                    timeout=45.0,
+                )
+                saves = results[:2]
+                searches = results[2:5]
+                statuses = results[5:8]
+                healths = results[8:]
+
+                for payload in saves:
+                    assert "error" not in payload, payload
+                    assert payload["status"] == "committed", payload
+                    assert payload["replayed"] is False
+                for payload in searches:
+                    assert "error" not in payload, payload
+                    assert payload["total_works"] >= 1
+                for payload in statuses:
+                    assert payload["version"] == EXPECTED_VERSION
+                    assert payload["entries"] > 0
+                for status_code, payload in healths:
+                    assert status_code == 200
+                    assert payload["status"] == "ok"
+                    assert payload["ready"] is True
+                    assert payload["has_error"] is False
+
+                async with _mcp_session(live) as (session, _init):
+                    for _request_id, metadata in entries:
+                        found = await _call_tool(
+                            session, "annex-lib-search", {"text": metadata["title"]}
+                        )
+                        assert found["total_works"] == 1, found
+
+        asyncio.run(scenario())
+    finally:
+        manager.stop()
+
+
 # --------------------------------------------------------------------------- #
 # 7. Subprocess CLI E2E, SIGTERM shutdown and secret non-leakage
 # --------------------------------------------------------------------------- #
@@ -1389,7 +1826,7 @@ def test_subprocess_cli_serves_bearer_auth_and_shuts_down_without_leaking_token(
             assert health_payload["service"] == "annex-library"
             assert health_payload["version"] == EXPECTED_VERSION
             assert health_payload["transport"] == "streamable-http"
-            assert health_payload["last_error"] is None
+            assert health_payload["has_error"] is False
 
             without_token = client.get(f"{base_url}/status")
             _assert_unauthorized(without_token)
@@ -1410,10 +1847,13 @@ def test_subprocess_cli_serves_bearer_auth_and_shuts_down_without_leaking_token(
             stdout, stderr = proc.communicate()
             pytest.fail(f"server did not exit after SIGTERM; stderr:\n{stderr}")
 
-        # Uvicorn completes graceful shutdown and then re-raises SIGTERM, so the
-        # process exit status is either 0 or the negative signal number.
-        assert proc.returncode in (0, -signal.SIGTERM), (
+        # Graceful shutdown returns from serve() normally, stops the manager,
+        # and exits with status 0 rather than dying from the signal.
+        assert proc.returncode == 0, (
             f"unclean exit {proc.returncode}; stderr:\n{stderr}"
+        )
+        assert (
+            f"annex-library {EXPECTED_VERSION} listening on {base_url}/mcp" in stderr
         )
         assert "Application shutdown complete" in stderr
         assert token not in stderr, "Bearer token leaked into stderr"

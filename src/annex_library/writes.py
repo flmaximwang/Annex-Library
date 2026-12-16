@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -115,6 +116,19 @@ def _save_attachments_md(name: str) -> bool:
     return name.casefold().endswith(".md")
 
 
+_WRITE_LOCKS: dict[str, threading.RLock] = {}
+_WRITE_LOCKS_GUARD = threading.Lock()
+
+
+def _write_thread_lock(path: Path) -> threading.RLock:
+    key = str(path.absolute())
+    with _WRITE_LOCKS_GUARD:
+        lock = _WRITE_LOCKS.get(key)
+        if lock is None:
+            lock = _WRITE_LOCKS[key] = threading.RLock()
+        return lock
+
+
 def execute_write(
     manager: IndexManager,
     operation: str,
@@ -134,21 +148,27 @@ def execute_write(
     except (ValueError, TypeError) as exc:
         raise WriteError("invalid_argument", "The request must contain JSON-compatible values") from exc
 
-    with (git_dir / "annex-library-write.lock").open("a+b") as lock, manager._lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        replay = _committed(root, request_key, payload_digest)
-        if replay is not None:
-            return _publish(manager, replay, replayed=True)
-        if any((git_dir / name).exists() for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")):
-            raise WriteError("conflict", "Finish the active Git operation before writing the archive")
-        if _git(root, "ls-files", "--unmerged").stdout:
-            raise WriteError("conflict", "Resolve the unmerged Git index before writing the archive")
-        plan = prepare(root)
-        if not plan.records and not plan.attachments and not plan.texts:
-            manager.refresh_now()
-            return {"status": "unchanged", "commit_sha": None, **plan.locator}
-        sha = _commit(root, plan, operation, request_key, payload_digest)
-        return _publish(manager, {"commit_sha": sha, **plan.locator}, replayed=False)
+    lock_path = git_dir / "annex-library-write.lock"
+    with _write_thread_lock(lock_path):
+        with lock_path.open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                with manager._lock:
+                    replay = _committed(root, request_key, payload_digest)
+                    if replay is not None:
+                        return _publish(manager, replay, replayed=True)
+                    if any((git_dir / name).exists() for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")):
+                        raise WriteError("conflict", "Finish the active Git operation before writing the archive")
+                    if _git(root, "ls-files", "--unmerged").stdout:
+                        raise WriteError("conflict", "Resolve the unmerged Git index before writing the archive")
+                    plan = prepare(root)
+                    if not plan.records and not plan.attachments and not plan.texts:
+                        manager.refresh_now()
+                        return {"status": "unchanged", "commit_sha": None, **plan.locator}
+                    sha = _commit(root, plan, operation, request_key, payload_digest)
+                    return _publish(manager, {"commit_sha": sha, **plan.locator}, replayed=False)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 def _commit(root: Path, plan: WritePlan, operation: str, request_key: str, payload: str) -> str:

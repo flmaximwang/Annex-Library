@@ -74,8 +74,8 @@ annex-library-mcp --transport http --library /path/to/Library \
 | Method and path | Authentication | Purpose |
 | --- | --- | --- |
 | `POST /mcp`, `GET /mcp`, `DELETE /mcp` (or `--path`) | `Authorization: Bearer <token>` when a token is configured | MCP Streamable HTTP endpoint. |
-| `GET /health` | None | Lightweight liveness/readiness JSON check with `status`, `service`, `version`, `transport`, `ready`, and `last_error`. It does not scan the catalog on disk. |
-| `GET /status` | `Authorization: Bearer <token>` when a token is configured | JSON index status (`status_payload`, the same fields as `--status` and `annex-lib status`). |
+| `GET /health` | None | Lightweight liveness/readiness JSON check with `status` (`"ok"` or `"degraded"`), `service`, `version`, `transport`, `ready`, and `has_error`. Returns HTTP `200` when ready and HTTP `503` when not ready. It does not scan the catalog on disk; the detailed `last_error` text stays on authenticated `GET /status`. |
+| `GET /status` | `Authorization: Bearer <token>` when a token is configured | JSON index status (`status_payload`, the same fields as `--status` / `annex-lib status`) from the warm server's current snapshot. |
 
 Check the running server:
 
@@ -85,6 +85,12 @@ curl -s http://127.0.0.1:8765/status
 # when a Bearer token is configured:
 curl -s -H "Authorization: Bearer $ANNEX_LIBRARY_TOKEN" http://127.0.0.1:8765/status
 ```
+
+`GET /status` returns the warm server's current snapshot (`status_payload(manager)`)
+without forcing a freshness check; `annex-lib status` performs an on-demand
+freshness check before printing the same document shape. `GET /health` omits the
+raw `last_error` text so an unauthenticated caller only sees `has_error: true`;
+authenticated `GET /status` still returns the detailed `last_error`.
 
 Stateful MCP sessions are the default: the server keeps session state between
 requests and expires idle sessions after `--session-idle-timeout` seconds
@@ -96,12 +102,18 @@ for MCP POST responses.
 
 ## Security and remote access
 
-- **Loopback by default.** The server listens on `127.0.0.1:8765`. The `mcp`
-  SDK's DNS rebinding protection is enabled for the loopback hosts
-  `127.0.0.1`, `localhost`, and `::1`.
+- **Loopback by default.** The server listens on `127.0.0.1:8765`. Loopback
+  DNS-rebinding protection is enabled for every loopback host variant
+  (`127.0.0.0/8`, `localhost` case-insensitively, and `::1` / `[::1]`) and
+  rejects an invalid `Host` (`421`) or `Origin` (`403`) on `/mcp`, `/health`,
+  and `/status`.
 - **Bearer authentication.** `--token`, `--token-file`, and
   `ANNEX_LIBRARY_TOKEN` protect `/mcp` and `/status` with
-  `Authorization: Bearer <token>`. `--token-file` and `--token` are mutually
+  `Authorization: Bearer <token>`. Tokens must be non-empty printable ASCII
+  without whitespace or control characters (`0x21..0x7E`), for example
+  `secrets.token_urlsafe(32)`; non-ASCII or whitespace-containing tokens are
+  rejected, and the secret is never echoed in error messages, logs, or
+  `HttpConfig` representations. `--token-file` and `--token` are mutually
   exclusive; `--token-file` overrides `ANNEX_LIBRARY_TOKEN` and keeps the secret
   out of process argv. Store the file with `chmod 600` and never commit it.
 - **Non-loopback bindings require authentication.** Binding a non-loopback host
@@ -143,7 +155,22 @@ still restrict who can reach the port.
 
 For a public hostname, terminate HTTPS at a reverse proxy (for example Caddy or
 nginx), forward the `Authorization` header, and keep the upstream server on
-`127.0.0.1` (or the Tailscale interface) with a token configured.
+`127.0.0.1` (or the Tailscale interface) with a token configured. When the
+upstream server binds `127.0.0.1`, the proxy must rewrite the `Host` header to
+the loopback address and port the server listens on (and either send an allowed
+`Origin` or omit it for browser clients), because loopback DNS-rebinding
+protection rejects foreign `Host` and `Origin` values on every route:
+
+- Caddy: `reverse_proxy 127.0.0.1:8765 { header_up Host 127.0.0.1:8765 }`
+  (set `header_up Origin http://127.0.0.1:8765` or strip the client `Origin`
+  for browser requests if needed).
+- nginx: `proxy_set_header Host 127.0.0.1:8765;` (and
+  `proxy_set_header Origin http://127.0.0.1:8765;` or clear `Origin` for
+  browser clients).
+
+Alternatively, bind the upstream server to its Tailscale or other non-loopback
+address with a Bearer token configured; non-loopback bindings do not apply the
+loopback Host/Origin allowlist and still require authentication.
 
 ## macOS persistence (`launchd` LaunchAgent)
 
@@ -237,8 +264,6 @@ Create `~/.config/systemd/user/annex-library-mcp.service`:
 ```ini
 [Unit]
 Description=Annex Library MCP server (persistent Streamable HTTP)
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple
@@ -262,6 +287,11 @@ ANNEX_LIBRARY_TOKEN=replace-with-a-long-random-token
 # ANNEX_LIBRARY_HTTP_PATH=/mcp
 # ANNEX_LIBRARY_STATELESS=1
 ```
+
+The user unit manager does not provide system-level target ordering, so user
+units intentionally omit `After=network-online.target` and
+`Wants=network-online.target`; those lines belong only on the system unit under
+`/etc/systemd/system/` below.
 
 Then enable lingering and start the service:
 
@@ -354,8 +384,6 @@ units, `annex-library-mcp.service` can serve the main Library on `8765` while
 ```ini
 [Unit]
 Description=Annex Library MCP server (Research Library)
-After=network-online.target
-Wants=network-online.target
 
 [Service]
 Type=simple

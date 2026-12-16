@@ -50,7 +50,8 @@ class IndexManager:
             try:
                 self.refresh_now()
             except Exception as exc:
-                self.state.last_error = f"{type(exc).__name__}: {exc}"
+                with self._lock:
+                    self.state.last_error = f"{type(exc).__name__}: {exc}"
 
     def refresh_now(self, *, force: bool = False) -> bool:
         """Refresh changed bundles, or rebuild the entire index when forced.
@@ -122,27 +123,46 @@ class IndexManager:
             return self.refresh_now()
         return False
 
+    def health_snapshot(self) -> tuple[bool, str | None]:
+        """Return a fast readiness snapshot without touching the catalog files."""
+        with self._lock:
+            ready = self.state.stats is not None and self.index.exists()
+            return ready, self.state.last_error
+
     def is_stale(self) -> bool:
         try:
             _, signatures = catalog_snapshot(self.index.library_root)
-            stats = self.state.stats
-            return stats is None or signatures != self._signatures or stats.revision != head_revision(self.index.library_root)
+            revision = head_revision(self.index.library_root)
+            with self._lock:
+                stats = self.state.stats
+                current_signatures = self._signatures
+            return (
+                stats is None
+                or signatures != current_signatures
+                or stats.revision != revision
+            )
         except Exception:
             return True
 
     def describe(self) -> dict:
-        stats = self.state.stats
+        with self._lock:
+            generation = self.state.generation
+            built_at = self.state.built_at
+            stats = self.state.stats
+            build_count = self.state.build_count
+            last_error = self.state.last_error
+        stale = self.is_stale()
         return {
-            "generation": self.state.generation,
+            "generation": generation,
             "index_path": str(self.index.path),
             "library_root": str(self.index.library_root),
-            "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.state.built_at))
-            if self.state.built_at else None,
+            "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(built_at))
+            if built_at else None,
             "entries": stats.entries if stats else None,
             "attachments": stats.attachments if stats else None,
             "diagnostics": stats.diagnostics if stats else None,
             "build_ms": round(stats.duration_ms, 1) if stats else None,
-            "rebuilds": self.state.build_count,
-            "stale": self.is_stale(),
-            "last_error": self.state.last_error,
+            "rebuilds": build_count,
+            "stale": stale,
+            "last_error": last_error,
         }

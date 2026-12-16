@@ -250,7 +250,8 @@ class Index:
 
     def meta(self, key: str) -> str | None:
         try:
-            row = self.conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+            with self.reading() as conn:
+                row = conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
         except sqlite3.OperationalError:
             return None
         return row[0] if row else None

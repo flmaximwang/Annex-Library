@@ -57,7 +57,7 @@ python3 -m venv .venv
 
 | Surface | Entry point | Use it when |
 | --- | --- | --- |
-| MCP server | `annex-library-mcp` over stdio | A long-lived MCP client should expose the tools as part of its own session and you can edit that client's configuration. |
+| MCP server | `annex-library-mcp` over stdio (default) or persistent Streamable HTTP (`--transport http`) | A long-lived MCP client should expose the tools as part of its own session and you can edit that client's configuration. Stdio keeps one process per client session; persistent HTTP serves one warm server to many sessions and clients. |
 | CLI | `annex-lib <command>` | You are in a shell or a script, or an agent needs one call per process and one JSON document back. It needs no MCP configuration and works at project level. |
 | Skill | [`skills/annex-library/SKILL.md`](skills/annex-library/SKILL.md) | An agent loads skills rather than MCP tools; the skill carries the catalog rules, write contract and retry semantics on top of the CLI. It requires `annex-lib` 0.4.0 or newer. |
 
@@ -89,10 +89,81 @@ with absolute paths on your machine; the executable is in `uv tool dir --bin`
 }
 ```
 
-The server uses stdio. Pass `--index /path/to/index.sqlite3` to use a separate
-cache for the checkout. To build the index and inspect its status without an MCP
-client, run `annex-library-mcp --library /path/to/Library --status` (or
-`annex-lib status --library /path/to/Library`).
+The server uses stdio by default. Pass `--index /path/to/index.sqlite3` to use a
+separate cache for the checkout. To build the index and inspect its status
+without an MCP client, run `annex-library-mcp --library /path/to/Library --status`
+(or `annex-lib status --library /path/to/Library`).
+
+### Persistent HTTP mode (avoid per-session startup overhead)
+
+Annex Library 0.5.0 can serve the same tools from one long-lived Streamable HTTP
+process instead of starting a fresh stdio server for every client session. The
+default transport remains `stdio`; start HTTP mode explicitly, and it listens on
+`http://127.0.0.1:8765/mcp` by default:
+
+```sh
+annex-library-mcp --transport http --library /path/to/Library
+```
+
+Point the client at the URL:
+
+```json
+{
+  "mcpServers": {
+    "annex-library": {
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+When the server uses a Bearer token (`--token`, `--token-file`, or
+`ANNEX_LIBRARY_TOKEN`), send the matching header:
+
+```json
+{
+  "mcpServers": {
+    "annex-library": {
+      "url": "http://127.0.0.1:8765/mcp",
+      "headers": {
+        "Authorization": "Bearer <token>"
+      }
+    }
+  }
+}
+```
+
+Check liveness and index status:
+
+```sh
+curl -s http://127.0.0.1:8765/health
+curl -s http://127.0.0.1:8765/status
+# when a Bearer token is configured:
+curl -s -H "Authorization: Bearer $ANNEX_LIBRARY_TOKEN" http://127.0.0.1:8765/status
+```
+
+`GET /health` is unauthenticated and does not scan the catalog on disk;
+`GET /status` returns the same status document as `annex-lib status` and is
+protected by the Bearer token when one is configured.
+
+The main options are `--transport {stdio,http,streamable-http}` /
+`ANNEX_LIBRARY_TRANSPORT` (default `stdio`; `http` is an alias for
+`streamable-http`), `--host` / `ANNEX_LIBRARY_HOST` (default `127.0.0.1`),
+`--port` / `ANNEX_LIBRARY_PORT` (default `8765`), `--path` /
+`ANNEX_LIBRARY_HTTP_PATH` (default `/mcp`; cannot be `/health` or `/status`),
+`--token` / `ANNEX_LIBRARY_TOKEN`, `--token-file`, `--stateless` /
+`ANNEX_LIBRARY_STATELESS`, `--json-response`, `--session-idle-timeout` (default
+`1800.0` seconds), and `--allow-remote-no-auth`. The existing `--library`,
+`--index`, and `--no-watch` flags still apply.
+
+The server binds loopback by default, and binding a non-loopback host without a
+token is refused (exit code 2) unless `--allow-remote-no-auth` is explicitly
+passed. Because `annex-lib-save` and `annex-lib-edit` operate on local Git /
+git-annex state and `staged_files` local paths, remote access must use Bearer
+authentication over a trusted network (Tailscale, an SSH tunnel, or an HTTPS
+reverse proxy) and never be exposed raw to the public internet. See
+[`docs/PERSISTENT-SERVER.md`](docs/PERSISTENT-SERVER.md) for complete macOS
+`launchd` and Linux `systemd` service setup.
 
 ## CLI usage
 

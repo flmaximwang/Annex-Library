@@ -4,6 +4,65 @@ All notable changes to Annex Library are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/): the public surface is the MCP tool
 set and the `annex-lib` command surface, with their arguments and result shapes.
 
+## [0.5.0] - 2026-12-16
+
+`annex-library-mcp` can now run as a persistent Streamable HTTP service with
+Bearer token authentication, health and status endpoints, and copy-paste
+deployment recipes for macOS `launchd` and Linux `systemd`.
+
+### Added
+
+- **Persistent Streamable HTTP transport (`--transport http` /
+  `streamable-http`).** The default transport stays `stdio`; `--transport http`
+  (alias `streamable-http`) serves one long-lived server on
+  `http://127.0.0.1:8765/mcp` so client sessions share a warm process, SQLite
+  connection, and filesystem watchdog instead of paying Python + `mcp` startup
+  (~0.56 s) and initial index adoption on every new session.
+- **`HttpConfig` flags and environment variables.** `--transport` /
+  `ANNEX_LIBRARY_TRANSPORT` (`stdio` default; `http` aliases
+  `streamable-http`), `--host` / `ANNEX_LIBRARY_HOST` (`127.0.0.1`), `--port` /
+  `ANNEX_LIBRARY_PORT` (`8765`, valid `1..65535`), `--path` /
+  `ANNEX_LIBRARY_HTTP_PATH` (`/mcp`; cannot be `/health` or `/status`),
+  `--token` / `ANNEX_LIBRARY_TOKEN`, `--token-file`, `--allow-remote-no-auth`,
+  `--stateless` / `ANNEX_LIBRARY_STATELESS`, `--json-response`, and
+  `--session-idle-timeout` (default `1800.0` seconds; `<= 0` disables idle
+  expiry).
+- **`/health` and `/status` endpoints.** `GET /health` is a lightweight
+  unauthenticated liveness/readiness JSON check (`status`, `service`, `version`,
+  `transport`, `ready`, `last_error`) that does not scan the catalog on disk.
+  `GET /status` returns the index status document (`status_payload`, the same
+  fields as `--status` / `annex-lib status`) and is protected by Bearer
+  authentication when a token is configured.
+- **Bearer token authentication and non-loopback safety check.** `--token`,
+  `--token-file` (UTF-8 file with the token, `chmod 600`, overrides
+  `ANNEX_LIBRARY_TOKEN`, mutually exclusive with `--token`, keeps the secret out
+  of process argv), and `ANNEX_LIBRARY_TOKEN` protect `/mcp` and `/status` with
+  `Authorization: Bearer <token>`. Binding a non-loopback host without a token
+  is refused with exit code 2 unless `--allow-remote-no-auth` is explicitly
+  passed and prints a warning. The default loopback bind keeps the `mcp` SDK's
+  DNS rebinding protection for `127.0.0.1`, `localhost`, and `::1`.
+- **Stateful and stateless session options.** Stateful MCP sessions are the
+  default with a configurable `--session-idle-timeout` (default `1800.0`
+  seconds); `--stateless` opts into stateless mode, useful across service
+  restarts when clients do not re-initialize sessions, and `--json-response`
+  returns JSON instead of an SSE stream on MCP POST responses when desired.
+- **Persistent server deployment guide.** `docs/PERSISTENT-SERVER.md` documents
+  quick start, every flag and environment variable, endpoints, session modes,
+  security and remote access (SSH forwarding and Tailscale), complete macOS
+  `launchd` LaunchAgent, Linux `systemd` user and system service units, and
+  running multiple Libraries on separate ports.
+
+### Changed
+
+- **Lazy import preservation for `annex-lib` CLI.** The CLI no longer imports
+  the MCP server stack (`mcp`) at startup, keeping the measured one-shot CLI
+  latency instead of adding HTTP transport dependencies to every invocation.
+- **Thread-safety hardening.** `Index.meta()`, `IndexManager.is_stale()`, and
+  `IndexManager.describe()` guard shared SQLite and refresh state so concurrent
+  HTTP handler threads and the refresh watchdog cannot race each other.
+- `README.md` describes persistent HTTP mode alongside the existing stdio MCP
+  setup.
+
 ## [0.4.0] - 2026-12-10
 
 Annex Library moves to declarative `config.json` configuration, unified

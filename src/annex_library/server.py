@@ -11,15 +11,25 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
-
-from mcp.server.mcpserver import MCPServer
+from typing import TYPE_CHECKING
 
 from . import __version__
-from .config import Config
+from .config import (
+    DEFAULT_SESSION_IDLE_TIMEOUT,
+    DEFAULT_TRANSPORT,
+    ENV_TRANSPORT,
+    Config,
+    HttpConfig,
+    normalize_transport,
+)
 from .index import Index
 from .refresh import IndexManager
 from .tool_table import TOOLS, make_tool_callable
+
+if TYPE_CHECKING:
+    from mcp.server.mcpserver import MCPServer
 
 SERVICE_NAME = "annex-library"
 
@@ -57,6 +67,8 @@ availability.
 
 
 def build_server(manager: IndexManager) -> MCPServer:
+    from mcp.server.mcpserver import MCPServer
+
     server = MCPServer(SERVICE_NAME, instructions=_INSTRUCTIONS, version=__version__)
     for spec in TOOLS:
         server.tool(name=spec.name, title=spec.title, description=spec.description)(
@@ -72,34 +84,119 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--no-watch", action="store_true", help="disable the refresh watchdog")
     parser.add_argument("--rebuild", action="store_true", help="rebuild the index and exit")
     parser.add_argument("--status", action="store_true", help="print index status and exit")
+    parser.add_argument(
+        "--transport",
+        choices=("stdio", "http", "streamable-http"),
+        default=None,
+        help=f"MCP transport (default: ${ENV_TRANSPORT} or {DEFAULT_TRANSPORT})",
+    )
+    parser.add_argument(
+        "--host",
+        default=None,
+        help="HTTP listen host (default: $ANNEX_LIBRARY_HOST or 127.0.0.1)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="HTTP listen port (default: $ANNEX_LIBRARY_PORT or 8765)",
+    )
+    parser.add_argument(
+        "--path",
+        default=None,
+        help="Streamable HTTP endpoint path (default: $ANNEX_LIBRARY_HTTP_PATH or /mcp)",
+    )
+    parser.add_argument("--token", default=None, help="Bearer token for HTTP transport")
+    parser.add_argument(
+        "--token-file",
+        default=None,
+        help="Read the HTTP Bearer token from a UTF-8 file",
+    )
+    parser.add_argument(
+        "--allow-remote-no-auth",
+        action="store_true",
+        default=False,
+        help="Allow binding a non-loopback host without authentication",
+    )
+    parser.add_argument(
+        "--stateless",
+        action="store_true",
+        default=None,
+        help="Run Streamable HTTP without server-side sessions",
+    )
+    parser.add_argument(
+        "--json-response",
+        action="store_true",
+        default=False,
+        help="Return JSON HTTP responses instead of SSE where supported",
+    )
+    parser.add_argument(
+        "--session-idle-timeout",
+        type=float,
+        default=DEFAULT_SESSION_IDLE_TIMEOUT,
+        help=(
+            f"Idle timeout in seconds for stateful HTTP sessions "
+            f"(default: {DEFAULT_SESSION_IDLE_TIMEOUT:g}; <=0 disables)"
+        ),
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
+    transport = DEFAULT_TRANSPORT
+    http_config: HttpConfig | None = None
+    if not (args.rebuild or args.status):
+        try:
+            transport = normalize_transport(
+                args.transport
+                if args.transport is not None
+                else os.environ.get(ENV_TRANSPORT)
+            )
+            if transport == "streamable-http":
+                http_config = HttpConfig.from_env(
+                    host=args.host,
+                    port=args.port,
+                    path=args.path,
+                    token=args.token,
+                    token_file=args.token_file,
+                    allow_remote_no_auth=args.allow_remote_no_auth,
+                    stateless=args.stateless,
+                    json_response=args.json_response,
+                    session_idle_timeout=args.session_idle_timeout,
+                )
+                http_config.check()
+        except (ValueError, OSError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+
     config = Config.from_env(library_root=args.library, index_path=args.index)
     config.check()
     manager = IndexManager(
         index=Index(config.index_path, config.library_root),
         watch=False if args.no_watch else config.watch,
     )
-    if args.rebuild:
-        manager.refresh_now(force=True)
-        print(json_status(manager))
-        manager.stop()
-        return 0
-    if args.status:
-        manager.ensure_fresh()
-        print(json_status(manager))
-        manager.stop()
-        return 0
-    manager.start()
-    server = build_server(manager)
     try:
-        asyncio.run(server.run_stdio_async())
+        if args.rebuild:
+            manager.refresh_now(force=True)
+            print(json_status(manager))
+            return 0
+        if args.status:
+            manager.ensure_fresh()
+            print(json_status(manager))
+            return 0
+        manager.start()
+        server = build_server(manager)
+        if transport == "streamable-http":
+            from .http_server import run_http_server
+
+            assert http_config is not None
+            run_http_server(server, manager, http_config)
+        else:
+            asyncio.run(server.run_stdio_async())
+        return 0
     finally:
         manager.stop()
-    return 0
 
 
 def status_payload(manager: IndexManager) -> dict:

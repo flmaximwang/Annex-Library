@@ -184,7 +184,8 @@ annex-lib check --library /path/to/Library --path DOI
 
 `annex-lib` resolves the Library in this order: `--library PATH`, then
 `$ANNEX_LIBRARY_ROOT`, then the Git root of the current directory when it looks
-like a Library, then `~/digitalmind/Library`. Run `annex-lib <command> --help`
+like a Library (otherwise `--library` or `$ANNEX_LIBRARY_ROOT` is required). Run
+`annex-lib <command> --help`
 for flags and defaults; the [skill](skills/annex-library/SKILL.md) covers the
 catalog rules, required metadata and exit codes.
 

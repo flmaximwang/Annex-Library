@@ -3,9 +3,9 @@
 Runs the real MCP server over stdio (the same transport a host would use) and
 asserts the acceptance criteria of the ticket against the configured checkout.
 
-    .venv/bin/python scripts/verify-crx1.py
+    ANNEX_LIBRARY_ROOT=/path/to/Library .venv/bin/python scripts/verify-crx1.py
 
-`ANNEX_LIBRARY_ROOT` selects the checkout (default: the production Library) and
+`ANNEX_LIBRARY_ROOT` selects the checkout (required) and
 `ANNEX_LIBRARY_INDEX` the disposable index (default: /tmp/anxidx/prod.sqlite3).
 The checkout is only read.
 """
@@ -22,7 +22,7 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 REPO = Path(__file__).resolve().parents[1]
-LIB = os.environ.get("ANNEX_LIBRARY_ROOT", "/Users/maxim/digitalmind/Library")
+LIB = os.environ.get("ANNEX_LIBRARY_ROOT", "").strip()
 IDX = os.environ.get("ANNEX_LIBRARY_INDEX", "/tmp/anxidx/prod.sqlite3")
 
 WILEY = (
@@ -40,6 +40,8 @@ def check(label: str, condition: object, detail: str = "") -> bool:
 
 
 async def main() -> int:
+    if not LIB:
+        raise SystemExit("ANNEX_LIBRARY_ROOT is required (point it to an Annex Library checkout)")
     params = StdioServerParameters(
         command=sys.executable,
         args=[

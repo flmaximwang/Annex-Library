@@ -79,7 +79,11 @@ def build_server(manager: IndexManager) -> MCPServer:
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog=SERVICE_NAME, description="Annex Library MCP service")
-    parser.add_argument("--library", default=None, help="Library checkout path")
+    parser.add_argument(
+        "--library",
+        default=None,
+        help="Library checkout path (required unless $ANNEX_LIBRARY_ROOT is set)",
+    )
     parser.add_argument("--index", default=None, help="SQLite index path (outside the checkout)")
     parser.add_argument("--no-watch", action="store_true", help="disable the refresh watchdog")
     parser.add_argument("--rebuild", action="store_true", help="rebuild the index and exit")
@@ -170,8 +174,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: {exc}", file=sys.stderr)
             return 2
 
-    config = Config.from_env(library_root=args.library, index_path=args.index)
-    config.check()
+    try:
+        config = Config.from_env(library_root=args.library, index_path=args.index)
+        config.check()
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
     manager = IndexManager(
         index=Index(config.index_path, config.library_root),
         watch=False if args.no_watch else config.watch,

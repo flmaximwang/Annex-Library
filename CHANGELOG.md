@@ -78,6 +78,10 @@ deployment recipes for macOS `launchd` and Linux `systemd`.
   `SIGINT` handlers stop Uvicorn and return normally, so the refresh manager is
   stopped and the process exits with status `0`; the `listening on` message is
   printed only after the bind succeeds.
+- **No hardcoded default Library path.** Removed `DEFAULT_LIBRARY_ROOT`
+  (`~/digitalmind/Library`) from `config.py`, `cli.py`, and verification
+  scripts; `--library` or `ANNEX_LIBRARY_ROOT` is required (while `annex-lib`
+  still auto-detects the Git root when run inside a Library checkout).
 - `README.md` describes persistent HTTP mode alongside the existing stdio MCP
   setup.
 

@@ -35,8 +35,8 @@ Resolution order, first match wins:
 1. `--library PATH` (accepted before or after the subcommand)
 2. `$ANNEX_LIBRARY_ROOT`
 3. the Git root of the current directory, **if** that root contains `config.json` or a catalog collection directory
-4. `~/digitalmind/Library`
 
+Outside a Library checkout, `--library` or `$ANNEX_LIBRARY_ROOT` is required.
 Always confirm the resolved checkout before any write:
 
 ```sh

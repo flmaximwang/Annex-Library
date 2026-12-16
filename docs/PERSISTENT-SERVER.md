@@ -65,7 +65,7 @@ annex-library-mcp --transport http --library /path/to/Library \
 | `--stateless` | `ANNEX_LIBRARY_STATELESS` | off | Opt in to stateless MCP sessions; the default is stateful sessions. |
 | `--json-response` | none | off | Return JSON instead of an SSE stream on MCP POST responses when desired. |
 | `--session-idle-timeout SECONDS` | none | `1800.0` | Idle expiry for stateful sessions; `<= 0` disables idle expiry. |
-| `--library PATH` | `ANNEX_LIBRARY_ROOT` | `~/digitalmind/Library` | Existing flag; Library checkout path. |
+| `--library PATH` | `ANNEX_LIBRARY_ROOT` | none (required) | Existing flag; Library checkout path. |
 | `--index PATH` | `ANNEX_LIBRARY_INDEX` | user cache | Existing flag; SQLite index path, must live outside the checkout. |
 | `--no-watch` | `ANNEX_LIBRARY_WATCH=0` | watchdog on | Existing flag; disables the refresh watchdog. |
 
@@ -196,7 +196,7 @@ Create `~/Library/LaunchAgents/com.annex-library.mcp.plist`:
         <string>--transport</string>
         <string>http</string>
         <string>--library</string>
-        <string>/Users/you/digitalmind/Library</string>
+        <string>/Users/you/Library</string>
         <string>--index</string>
         <string>/Users/you/Library/Caches/annex-library/index-v1.sqlite3</string>
         <string>--token-file</string>
@@ -269,7 +269,7 @@ Description=Annex Library MCP server (persistent Streamable HTTP)
 Type=simple
 EnvironmentFile=%h/.config/annex-library/env
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/.local/bin/annex-library-mcp --transport http --library %h/digitalmind/Library --index %h/.cache/annex-library/index-v1.sqlite3
+ExecStart=%h/.local/bin/annex-library-mcp --transport http --library %h/Library --index %h/.cache/annex-library/index-v1.sqlite3
 Restart=on-failure
 RestartSec=5
 
@@ -389,7 +389,7 @@ Description=Annex Library MCP server (Research Library)
 Type=simple
 EnvironmentFile=%h/.config/annex-library/research.env
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/.local/bin/annex-library-mcp --transport http --port 8766 --library %h/digitalmind/ResearchLibrary --index %h/.cache/annex-library/research-index-v1.sqlite3
+ExecStart=%h/.local/bin/annex-library-mcp --transport http --port 8766 --library %h/ResearchLibrary --index %h/.cache/annex-library/research-index-v1.sqlite3
 Restart=on-failure
 RestartSec=5
 

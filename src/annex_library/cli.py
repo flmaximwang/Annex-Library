@@ -25,7 +25,7 @@ from typing import Any, Sequence
 
 from . import __version__
 from .catalog import COLLECTIONS
-from .config import DEFAULT_LIBRARY_ROOT, ENV_LIBRARY_ROOT, Config
+from .config import ENV_LIBRARY_ROOT, Config
 from .index import Index
 from .refresh import IndexManager
 from .server import status_payload
@@ -70,8 +70,8 @@ def _common_parser() -> argparse.ArgumentParser:
         metavar="PATH",
         default=argparse.SUPPRESS,
         help=(
-            "Library checkout path (default: $ANNEX_LIBRARY_ROOT, the Git root of the "
-            "current directory when it looks like a Library, or ~/digitalmind/Library)"
+            "Library checkout path (required unless $ANNEX_LIBRARY_ROOT is set "
+            "or the current directory is inside a Library Git checkout)"
         ),
     )
     common.add_argument(
@@ -150,16 +150,19 @@ def looks_like_library(root: Path) -> bool:
 
 
 def resolve_library(explicit: str | None) -> Path:
-    """Resolve the Library: flag > env > Git root of cwd > ~/digitalmind/Library."""
+    """Resolve the Library: flag > env > Git root of cwd."""
     if explicit:
         return Path(explicit).expanduser().resolve()
-    from_env = os.environ.get(ENV_LIBRARY_ROOT)
+    from_env = os.environ.get(ENV_LIBRARY_ROOT, "").strip()
     if from_env:
         return Path(from_env).expanduser().resolve()
     git_root = _git_root(Path.cwd())
     if git_root is not None and looks_like_library(git_root):
         return git_root.resolve()
-    return DEFAULT_LIBRARY_ROOT.expanduser().resolve()
+    raise ValueError(
+        f"Library checkout path is required (pass --library, set {ENV_LIBRARY_ROOT}, "
+        "or run inside a Library Git checkout)"
+    )
 
 
 def _read_payload(value: str, flag: str) -> str:

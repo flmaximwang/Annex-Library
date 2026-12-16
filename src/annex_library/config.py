@@ -26,7 +26,6 @@ ENV_HTTP_PATH = "ANNEX_LIBRARY_HTTP_PATH"
 ENV_TOKEN = "ANNEX_LIBRARY_TOKEN"
 ENV_STATELESS = "ANNEX_LIBRARY_STATELESS"
 
-DEFAULT_LIBRARY_ROOT = Path.home() / "digitalmind" / "Library"
 INDEX_FILENAME = "index-v1.sqlite3"
 
 DEFAULT_TRANSPORT = "stdio"
@@ -51,11 +50,11 @@ def default_index_path() -> Path:
     return base / INDEX_FILENAME
 
 
-def default_library_root() -> Path:
-    override = os.environ.get(ENV_LIBRARY_ROOT)
+def default_library_root() -> Path | None:
+    override = os.environ.get(ENV_LIBRARY_ROOT, "").strip()
     if override:
         return Path(override).expanduser()
-    return DEFAULT_LIBRARY_ROOT
+    return None
 
 
 def normalize_transport(value: str | None) -> str:
@@ -322,6 +321,10 @@ class Config:
         index_path: str | os.PathLike[str] | None = None,
     ) -> "Config":
         root = Path(library_root).expanduser() if library_root else default_library_root()
+        if root is None:
+            raise ValueError(
+                f"Library checkout path is required (pass --library or set {ENV_LIBRARY_ROOT})"
+            )
         idx = Path(index_path).expanduser() if index_path else default_index_path()
         watch_env = os.environ.get(ENV_WATCH, "1").strip().lower()
         watch = watch_env not in {"0", "false", "no", "off"}

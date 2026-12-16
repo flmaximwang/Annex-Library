@@ -29,6 +29,7 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from annex_library import __version__
+from annex_library import config as config_module
 from annex_library import http_server as http_server_module
 from annex_library import refresh as refresh_module
 from annex_library import server as server_module
@@ -44,7 +45,9 @@ from annex_library.config import (
     ENV_STATELESS,
     ENV_TOKEN,
     ENV_TRANSPORT,
+    Config,
     HttpConfig,
+    default_library_root,
     is_loopback_host,
     load_token_file,
     normalize_http_path,
@@ -1862,3 +1865,16 @@ def test_subprocess_cli_serves_bearer_auth_and_shuts_down_without_leaking_token(
         if proc.poll() is None:
             proc.kill()
             proc.communicate()
+
+
+def test_library_root_has_no_hardcoded_default(capsys: pytest.CaptureFixture[str]) -> None:
+    assert not hasattr(config_module, "DEFAULT_LIBRARY_ROOT")
+    assert default_library_root() is None
+    with pytest.raises(ValueError, match="ANNEX_LIBRARY_ROOT"):
+        Config.from_env()
+
+    for argv in (["--transport", "http"], ["--status"]):
+        code = server_main(argv)
+        assert code == 2
+        err = capsys.readouterr().err
+        assert "ANNEX_LIBRARY_ROOT" in err

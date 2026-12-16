@@ -184,6 +184,16 @@ def test_flag_wins_over_the_environment(fixture_library, tmp_path, capsys, monke
     assert Path(payload["library_root"]).resolve() == fixture_library.resolve()
 
 
+def test_missing_library_outside_checkout_exits_2(tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv("ANNEX_LIBRARY_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+    code, payload = _run(capsys, "status", "--index", str(tmp_path / "cli.sqlite3"))
+    assert code == 2
+    assert payload["error"]["code"] == "config"
+    assert "ANNEX_LIBRARY_ROOT" in payload["error"]["message"]
+
+
 def test_save_and_edit_replay_the_mcp_payload(cli_clone: Path, tmp_path: Path, capsys):
     root = cli_clone
     index = tmp_path / "cli.sqlite3"

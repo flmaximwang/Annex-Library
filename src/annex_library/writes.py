@@ -18,33 +18,25 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 
 from .catalog import (
-    COLLECTIONS,
     METADATA_NAME as METADATA_FILE,
     SUMMARY_NAME as RECORD_FILE,
-    VIDEO_COLLECTIONS,
     Scanner,
     catalog_scope,
 )
 from ._locking import exclusive_file_lock
+from .auto_id import generate_auto_id, has_sequence_token
+from .classifications import get_classification
 from .index import lookup_by_path
 from .metadata_extract import extract_metadata
 from .normalize import (
     clean_tag,
     clean_tags,
-    normalize_doi,
     normalize_tag,
-    parse_iso_date,
     validate_tag_syntax,
 )
 from .refresh import IndexManager
-from .spec import CatalogSpec, SpecError, load_spec
-from .validation import (
-    DOI,
-    ISBN_NAME,
-    canonical_isbn,
-    isbn_digits,
-    validate_metadata,
-)
+from .spec import CatalogSpec, CollectionSpec, SpecError, load_spec
+from .validation import validate_metadata
 
 
 class WriteError(Exception):
@@ -295,6 +287,11 @@ def save_record(
     if not isinstance(local, bool):
         raise WriteError("invalid_argument", "local must be a boolean")
 
+    try:
+        spec = load_spec(manager.index.library_root)
+    except SpecError as exc:
+        raise WriteError("invalid_config", str(exc)) from exc
+
     fields = dict(metadata)
     collection = fields.pop("collection", None)
     raw_body = fields.pop("body", None)
@@ -305,20 +302,26 @@ def save_record(
     else:
         body = raw_body if (not raw_body or raw_body.endswith("\n")) else raw_body + "\n"
 
-    if "id" in fields:
-        raise WriteError("invalid_argument", "The service allocates Misc and SelfHosted IDs")
-    if collection is None and "video_id" in fields:
+    if collection is None or not isinstance(collection, str) or not collection.strip():
+        raise WriteError("invalid_argument", "metadata.collection is required")
+    col_spec = spec.collection(collection)
+    if col_spec is None:
+        raise WriteError(
+            "collection_disabled",
+            f"Collection {collection} is not enabled by config.json",
+            collection=collection,
+        )
+    handler = get_classification(col_spec.classification)
+    if (
+        col_spec.auto_id is not None
+        and col_spec.auto_id.field in fields
+        and not col_spec.auto_id.allow_explicit
+    ):
         raise WriteError(
             "invalid_argument",
-            "metadata.collection is required for the video collections",
+            f"Collection {collection} allocates {col_spec.auto_id.field} automatically; "
+            f"do not pass metadata.{col_spec.auto_id.field}",
         )
-    if collection is not None and (not isinstance(collection, str) or collection not in COLLECTIONS):
-        raise WriteError("invalid_argument", f"Save supports the collections: {', '.join(COLLECTIONS)}")
-
-    try:
-        spec = load_spec(manager.index.library_root)
-    except SpecError as exc:
-        raise WriteError("invalid_config", str(exc)) from exc
 
     with tempfile.TemporaryDirectory(prefix="annex-library-stage-") as temp:
         staged: dict[str, Path] = {}
@@ -340,53 +343,16 @@ def save_record(
             if first_pdf is None and source.suffix.casefold() == ".pdf":
                 first_pdf = copy
 
-        # Determine collection when omitted.
-        pre_extracted: dict | None = None
-        if collection is None:
-            if "doi" in fields:
-                collection = "DOI"
-            elif "isbn" in fields:
-                collection = "ISBN"
-            elif first_pdf is not None:
-                pre_extracted = extract_metadata(
-                    collection=None,
-                    pdf_path=first_pdf,
-                    metadata=fields,
-                    local_only=local,
-                    spec=spec,
-                )
-                inferred = pre_extracted["collection"]
-                if inferred in {"DOI", "ISBN"}:
-                    collection = inferred
-                elif raw_body is not None:
-                    collection = "Misc"
-                else:
-                    collection = "SelfHosted"
-            elif raw_body is not None:
-                collection = "Misc"
-            else:
-                raise WriteError("invalid_argument", "metadata.collection is required for this save")
-
-        if not spec.enabled(collection):
-            raise WriteError(
-                "collection_disabled",
-                f"Collection {collection} is not enabled by config.json",
-                collection=collection,
-            )
-
         # Extract / enrich missing metadata from staged PDF and/or online lookup.
-        if pre_extracted is not None and pre_extracted["collection"] == collection:
-            _merge_extracted(fields, pre_extracted)
-        elif first_pdf is not None or collection in {"DOI", "ISBN"}:
-            if collection in {"DOI", "ISBN", "SelfHosted"}:
-                extracted = extract_metadata(
-                    collection=collection,
-                    pdf_path=first_pdf,
-                    metadata=fields,
-                    local_only=local,
-                    spec=spec,
-                )
-                _merge_extracted(fields, extracted)
+        if first_pdf is not None or col_spec.classification in {"doi", "isbn"}:
+            extracted = extract_metadata(
+                collection=collection,
+                pdf_path=first_pdf,
+                metadata=fields,
+                local_only=local,
+                spec=spec,
+            )
+            _merge_extracted(fields, extracted)
 
         fields.setdefault("stage", "library")
         fields.setdefault("captured", datetime.now(timezone.utc).strftime("%Y-%m-%d"))
@@ -397,21 +363,10 @@ def save_record(
         ):
             fields["tags"] = clean_tags(fields["tags"])
 
-        if collection == "DOI":
-            doi = fields.get("doi")
-            normalized = normalize_doi(doi) if isinstance(doi, str) else ""
-            if not DOI.fullmatch(normalized) or "\\" in normalized or "\x00" in normalized:
-                raise WriteError("invalid_argument", "metadata.doi must be a valid archive DOI")
-            fields["doi"] = normalized
-        elif collection == "ISBN":
-            isbn = canonical_isbn(fields.get("isbn"))
-            if isbn is None:
-                raise WriteError("invalid_argument", "metadata.isbn must be a valid ISBN-10 or ISBN-13")
-            fields["isbn"] = isbn
-        elif collection in VIDEO_COLLECTIONS:
-            video_id = fields.get("video_id")
-            if not isinstance(video_id, str) or not _valid_video_id(video_id):
-                raise WriteError("invalid_argument", "metadata.video_id must be a platform identifier without separators")
+        try:
+            handler.normalize_save_fields(fields, col_spec)
+        except ValueError as exc:
+            raise WriteError("invalid_argument", str(exc)) from exc
 
         encoded_payload = {
             "collection": collection,
@@ -427,15 +382,6 @@ def save_record(
             encoded_payload,
             lambda root: _prepare_save(root, collection, fields, body, staged, spec=spec),
         )
-
-
-def _valid_video_id(value: str) -> bool:
-    return (
-        bool(value)
-        and value not in {".", ".."}
-        and not any(char in value for char in "/\\\x00")
-        and not any(char.isspace() for char in value)
-    )
 
 
 def _json_equal(a: object, b: object) -> bool:
@@ -525,46 +471,64 @@ def _prepare_save(
 ) -> WritePlan:
     fields = dict(fields)
     col_spec = spec.collection(collection)
+    if col_spec is None:
+        raise WriteError(
+            "collection_disabled",
+            f"Collection {collection} is not enabled by config.json",
+            collection=collection,
+        )
+    handler = get_classification(col_spec.classification)
     title_slug = _slug(fields.get("title") if isinstance(fields.get("title"), str) else "", "Untitled")
 
-    if collection in {"Misc", "SelfHosted"}:
-        allocated_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-        fields["id"] = allocated_id
-        rel_bundle = col_spec.render_bundle(fields, wildcard=title_slug)
-        bundle = f"{collection}/{rel_bundle}"
-        _ensure_safe(root, bundle)
-        if (root / bundle).exists():
-            raise WriteError("conflict", "Allocated timestamp is already in use. Retry the request.")
-    elif collection == "ISBN":
-        bundle = _isbn_bundle(root, fields["isbn"])
-        existing_isbn = bundle.removeprefix("ISBN/ISBN-")
-        if existing_isbn != fields["isbn"] and isbn_digits(existing_isbn) == isbn_digits(fields["isbn"]):
-            fields["isbn"] = existing_isbn
-    elif collection == "DOI":
-        rel_bundle = col_spec.render_bundle(fields, wildcard=title_slug)
-        paper_root = root / "DOI"
-        _ensure_safe(root, "DOI/placeholder")
-        candidates = (
-            [p.name for p in paper_root.iterdir() if p.is_dir() and p.name.casefold() == rel_bundle.casefold()]
-            if paper_root.is_dir()
-            else []
+    generated_id = False
+    if col_spec.auto_id is not None and col_spec.auto_id.field not in fields:
+        existing_ids = (
+            _existing_ids_for_collection(root, col_spec)
+            if has_sequence_token(col_spec.auto_id)
+            else ()
         )
-        if len(candidates) > 1:
-            raise WriteError("conflict", "Multiple archive directories have this DOI")
-        if candidates:
-            bundle = f"DOI/{candidates[0]}"
-        else:
-            # Preserve canonical arXiv casing on first creation.
-            if rel_bundle.lower().startswith("doi-10.48550_arxiv."):
-                rel_bundle = "DOI-10.48550_arXiv." + rel_bundle[len("doi-10.48550_arxiv.") :]
-            bundle = f"DOI/{rel_bundle}"
-    else:
-        assert collection in VIDEO_COLLECTIONS
-        bundle = _video_bundle(root, collection, fields, col_spec=col_spec, title_slug=title_slug)
+        try:
+            fields[col_spec.auto_id.field] = generate_auto_id(
+                col_spec.auto_id,
+                fields,
+                existing_ids=existing_ids,
+                encode_fn=col_spec.encode_value,
+            )
+        except ValueError as exc:
+            raise WriteError("invalid_argument", str(exc)) from exc
+        generated_id = True
+
+    if col_spec.template_values(fields) is None:
+        problems = [
+            problem
+            for problem in validate_metadata(f"{collection}/_", collection, fields, spec=spec)
+            if problem.get("severity") == "error"
+        ]
+        if problems:
+            raise WriteError(
+                "validation_failed",
+                "Record metadata failed validation",
+                diagnostics=problems,
+            )
+        raise WriteError("invalid_argument", f"Missing required template metadata for {collection}")
+
+    bundle = handler.resolve_bundle(
+        root,
+        col_spec,
+        fields,
+        title_slug=title_slug,
+        ensure_safe=_ensure_safe,
+        conflict_error=lambda message, **detail: WriteError("conflict", message, **detail),
+    )
+    if generated_id and (root / bundle).exists():
+        raise WriteError(
+            "conflict",
+            f"Generated ID {fields[col_spec.auto_id.field]!r} collides with existing bundle {bundle}",
+        )
 
     meta_path = f"{bundle}/{METADATA_FILE}"
     record = f"{bundle}/{RECORD_FILE}"
-    asset_prefix = bundle if collection in {"DOI", "ISBN"} else f"{bundle}/assets"
+    asset_prefix = f"{bundle}/{col_spec.assets_dir}" if col_spec.assets_dir else bundle
 
     problems = [
         problem
@@ -581,8 +545,8 @@ def _prepare_save(
         "record_path": record,
         "metadata_path": meta_path,
     }
-    if collection in {"Misc", "SelfHosted"}:
-        locator["id"] = fields["id"]
+    if col_spec.auto_id is not None and col_spec.auto_id.field in fields:
+        locator[col_spec.auto_id.field] = fields[col_spec.auto_id.field]
 
     plan = WritePlan(locator)
     _record_pair_plan(root, plan, meta_path, record, fields, body)
@@ -590,78 +554,32 @@ def _prepare_save(
     return plan
 
 
-def _isbn_bundle(root: Path, isbn: str) -> str:
-    """Resolve the ISBN bundle, reusing one canonical directory per ISBN."""
-    digits = isbn_digits(isbn)
-    book_root = root / "ISBN"
-    _ensure_safe(root, "ISBN/placeholder")
-    if not book_root.is_dir():
-        return f"ISBN/ISBN-{isbn}"
-    matches = []
-    malformed = []
-    for name in sorted(p.name for p in book_root.iterdir() if p.is_dir()):
-        if not name.startswith("ISBN-"):
+def _existing_ids_for_collection(root: Path, col_spec: CollectionSpec) -> list[str]:
+    """Collect existing auto-ID values for sequence-token templates."""
+    auto_id = col_spec.auto_id
+    if auto_id is None:
+        return []
+    collection_root = root / col_spec.name
+    if not collection_root.is_dir():
+        return []
+    found: set[str] = set()
+    for child in collection_root.iterdir():
+        if child.is_dir():
+            found.add(child.name)
+    pattern = "/".join(["*"] * col_spec.bundle_depth + [METADATA_FILE])
+    for meta_path in collection_root.glob(pattern):
+        if not meta_path.is_file():
             continue
-        candidate = name[5:]
-        if isbn_digits(candidate) != digits and not isbn_digits(candidate).startswith(digits):
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
             continue
-        if ISBN_NAME.fullmatch(name):
-            matches.append(name)
-        else:
-            malformed.append(name)
-    if len(matches) > 1:
-        raise WriteError("conflict", f"Multiple archive directories hold this ISBN: {', '.join(matches)}")
-    if matches:
-        return f"ISBN/{matches[0]}"
-    if malformed:
-        raise WriteError(
-            "conflict",
-            f"An ISBN directory with an unverified suffix already exists: {', '.join(malformed)}",
-        )
-    return f"ISBN/ISBN-{isbn}"
-
-
-def _video_bundle(root: Path, collection: str, fields: dict, *, col_spec, title_slug: str) -> str:
-    """Resolve the video bundle path from ``col_spec.bundle``."""
-    video_id = fields["video_id"]
-    published = str(fields.get("published", ""))
-    if collection != "Vimeo":
-        match = re.search(r"\d{4}-\d{2}-\d{2}", published)
-        if match is None or parse_iso_date(match[0]) is None:
-            raise WriteError("invalid_argument", "metadata.published must carry a YYYY-MM-DD publication date")
-
-    values = col_spec.template_values(fields)
-    if values is None:
-        problems = [
-            problem
-            for problem in validate_metadata(
-                f"{collection}/{video_id}",
-                collection,
-                fields,
-                spec=CatalogSpec(schema=1, formats={}, collections={collection: col_spec}, source="file"),
-                metadata_path=f"{collection}/{video_id}/{METADATA_FILE}",
-            )
-            if problem.get("severity") == "error"
-        ]
-        if problems:
-            raise WriteError("validation_failed", "Record metadata failed validation", diagnostics=problems)
-        raise WriteError("invalid_argument", f"Missing required template metadata for {collection}")
-
-    rel_bundle = col_spec.render_bundle(fields, wildcard=title_slug)
-    bundle = f"{collection}/{rel_bundle}"
-    _ensure_safe(root, f"{collection}/{video_id}/placeholder")
-    if col_spec.bundle_depth == 2:
-        parent = root / collection / video_id
-        folder = rel_bundle.split("/", 1)[1]
-        if parent.is_dir():
-            existing = sorted(p.name for p in parent.iterdir() if p.is_dir())
-            if existing and existing != [folder]:
-                raise WriteError(
-                    "conflict",
-                    f"Video {video_id} is already archived as {existing[0]}",
-                    bundle=f"{collection}/{video_id}/{existing[0]}",
-                )
-    return bundle
+        if not isinstance(data, dict):
+            continue
+        value = data.get(auto_id.field)
+        if isinstance(value, str) and value.strip():
+            found.add(value.strip())
+    return sorted(found)
 
 
 def _resolve_edit_target(
@@ -676,9 +594,6 @@ def _resolve_edit_target(
         raise WriteError("invalid_argument", "Expected a Library-relative record path or entry_id")
 
     if "/" in cleaned:
-        scope = catalog_scope(cleaned, spec=spec)
-        if not scope:
-            raise WriteError("invalid_argument", "Expected a Library-relative catalog record path")
         collection = parts[0]
         if not spec.enabled(collection):
             raise WriteError(
@@ -686,6 +601,9 @@ def _resolve_edit_target(
                 f"Collection {collection} is not enabled by config.json",
                 path=cleaned,
             )
+        scope = catalog_scope(cleaned, spec=spec)
+        if not scope:
+            raise WriteError("invalid_argument", "Expected a Library-relative catalog record path")
 
     manager.ensure_fresh()
     with manager.index.reading():
@@ -727,18 +645,25 @@ def edit_record(
 ) -> dict:
     if not isinstance(field_updates, dict):
         raise WriteError("invalid_argument", "field_updates must be a JSON object")
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise WriteError("invalid_argument", "Expected the content revision returned by search")
-    immutable = {"doi", "DOI", "id", "pmid", "arxiv_id", "video_id", "isbn"}
-    if immutable & field_updates.keys():
-        raise WriteError("invalid_argument", "Catalog identifiers are fixed by the archive path")
-
     try:
         spec = load_spec(manager.index.library_root)
     except SpecError as exc:
         raise WriteError("invalid_config", str(exc)) from exc
 
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise WriteError("invalid_argument", "Expected the content revision returned by search")
+
     collection, bundle, meta_path, summary_path = _resolve_edit_target(manager, path, spec=spec)
+    col_spec = spec.collection(collection)
+    immutable = (
+        set(col_spec.bundle.placeholders) | set(col_spec.entry_id.placeholders)
+        if col_spec is not None
+        else set()
+    )
+    if col_spec is not None and col_spec.classification == "doi":
+        immutable.add("DOI")
+    if immutable & field_updates.keys():
+        raise WriteError("invalid_argument", "Catalog identifiers are fixed by the archive path")
     return execute_write(
         manager,
         "edit",

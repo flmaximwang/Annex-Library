@@ -20,8 +20,9 @@ from typing import Any
 
 from pypdf import PdfReader
 
-from .spec import DEFAULT_CONFIG, CatalogSpec, parse_spec
-from .validation import canonical_isbn, isbn_digits
+from .classifications import CLASSIFICATIONS, get_classification
+from .classifications.isbn import canonical_isbn, isbn_digits
+from .spec import CatalogSpec
 
 __all__ = [
     "GIT_ANNEX_WARNING",
@@ -77,6 +78,35 @@ _HEADER_RE = re.compile(
     re.I,
 )
 _EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+
+# Historical required-field sets for callers that invoke ``extract_metadata``
+# without a ``CatalogSpec``.  Schema 2 configs always supply these explicitly;
+# these defaults only preserve the built-in DOI/ISBN behaviour when no spec is
+# available.
+_LEGACY_REQUIRED: dict[str | None, tuple[str, ...]] = {
+    "DOI": (
+        "doi",
+        "title",
+        "source",
+        "url",
+        "published",
+        "captured",
+        "stage",
+        "tags",
+        "authors",
+        "version_type",
+    ),
+    "ISBN": (
+        "isbn",
+        "title",
+        "source",
+        "published",
+        "captured",
+        "stage",
+        "tags",
+        "authors",
+    ),
+}
 
 
 # --------------------------------------------------------------------------- #
@@ -809,35 +839,6 @@ def fetch_openlibrary(isbn: str, *, timeout: float = 15.0) -> dict[str, Any] | N
 
 
 # --------------------------------------------------------------------------- #
-# Bundle-name fallbacks
-# --------------------------------------------------------------------------- #
-
-
-def _doi_from_bundle(bundle_name: str) -> str | None:
-    name = bundle_name.strip()
-    if name[:4].casefold() != "doi-":
-        return None
-    rest = name[4:]
-    if "/" not in rest:
-        match = re.match(r"^(10\.\d{4,})_(.+)$", rest)
-        if match is not None:
-            rest = f"{match.group(1)}/{match.group(2)}"
-    return _doi_from_text(rest)
-
-
-def _isbn_from_bundle(bundle_name: str) -> str | None:
-    name = bundle_name.strip()
-    if name[:5].casefold() != "isbn-":
-        return None
-    stripped = name[5:].strip()
-    if not stripped:
-        return None
-    # Bundle names are caller-supplied labels, so keep the stripped value when
-    # the checksum is not valid instead of silently dropping the identifier.
-    return canonical_isbn(stripped) or stripped
-
-
-# --------------------------------------------------------------------------- #
 # Main entry point
 # --------------------------------------------------------------------------- #
 
@@ -855,20 +856,6 @@ def _absent(fields: Mapping[str, object], name: str) -> bool:
     return False
 
 
-def _fill_absent(fields: dict[str, Any], candidate: Mapping[str, object]) -> None:
-    for key, value in candidate.items():
-        if value is None:
-            continue
-        if key == "raw":
-            continue
-        if isinstance(value, str) and not value.strip():
-            continue
-        if isinstance(value, (list, tuple)) and key == "authors" and not value:
-            continue
-        if key not in fields:
-            fields[key] = value
-
-
 def extract_metadata(
     *,
     collection: str | None = None,
@@ -884,7 +871,6 @@ def extract_metadata(
     it can extract, and Crossref / OpenLibrary are consulted only when a
     required bibliography field is still missing and ``local_only`` is false.
     """
-    spec = spec or parse_spec(DEFAULT_CONFIG, source="default")
     fields: dict[str, Any] = {}
     sources: dict[str, Any] = {}
     warnings: list[str] = []
@@ -898,14 +884,18 @@ def extract_metadata(
                 fields[key] = value
 
     if bundle_name:
-        if "doi" not in fields:
-            doi = _doi_from_bundle(bundle_name)
-            if doi is not None:
-                fields["doi"] = doi
-        if "isbn" not in fields:
-            isbn = _isbn_from_bundle(bundle_name)
-            if isbn is not None:
-                fields["isbn"] = isbn
+        col_spec = (
+            spec.collection(collection)
+            if spec is not None and collection is not None
+            else None
+        )
+        if col_spec is not None:
+            get_classification(col_spec.classification).extract_bundle_hints(
+                bundle_name, fields
+            )
+        else:
+            for handler in CLASSIFICATIONS.values():
+                handler.extract_bundle_hints(bundle_name, fields)
 
     if pdf_path is not None:
         pdf = extract_pdf_local(Path(pdf_path))
@@ -918,38 +908,61 @@ def extract_metadata(
             sources["pdf"] = raw_pdf
 
     if collection is None:
-        if fields.get("doi"):
-            collection = "DOI"
-        elif fields.get("isbn"):
-            collection = "ISBN"
+        if spec is not None:
+            if fields.get("doi"):
+                collection = next(
+                    (
+                        name
+                        for name, col in spec.collections.items()
+                        if col.classification == "doi"
+                    ),
+                    None,
+                )
+            elif fields.get("isbn"):
+                collection = next(
+                    (
+                        name
+                        for name, col in spec.collections.items()
+                        if col.classification == "isbn"
+                    ),
+                    None,
+                )
+            else:
+                collection = None
         else:
-            collection = "SelfHosted"
+            collection = (
+                "DOI"
+                if fields.get("doi")
+                else "ISBN"
+                if fields.get("isbn")
+                else None
+            )
 
-    required = spec.required_for(collection)
-    bibliography = [name for name in required if name not in {"stage", "captured", "tags"}]
+    col_spec = (
+        spec.collection(collection)
+        if spec is not None and collection is not None
+        else None
+    )
+    if col_spec is not None:
+        required = col_spec.required
+        handler = get_classification(col_spec.classification)
+    else:
+        required = _LEGACY_REQUIRED.get(collection, ()) if spec is None else ()
+        handler = (
+            get_classification("doi")
+            if fields.get("doi")
+            else get_classification("isbn")
+            if fields.get("isbn")
+            else get_classification(None)
+        )
 
-    needs_lookup = any(_absent(fields, name) for name in bibliography)
-    if needs_lookup and not local_only:
-        if collection == "DOI" and fields.get("doi"):
-            doi = str(fields["doi"])
-            result = fetch_crossref(doi)
-            if result is None:
-                warnings.append(f"Crossref lookup found no record for DOI {doi}")
-            else:
-                _fill_absent(fields, result)
-                raw = result.get("raw")
-                if isinstance(raw, Mapping):
-                    sources["crossref"] = dict(raw)
-        elif collection == "ISBN" and fields.get("isbn"):
-            isbn = str(fields["isbn"])
-            result = fetch_openlibrary(isbn)
-            if result is None:
-                warnings.append(f"OpenLibrary lookup found no record for ISBN {isbn}")
-            else:
-                _fill_absent(fields, result)
-                raw = result.get("raw")
-                if isinstance(raw, Mapping):
-                    sources["openlibrary"] = dict(raw)
+    handler.enrich_metadata(
+        fields,
+        sources,
+        warnings,
+        required=required or ("title", "authors", "url", "published", "source"),
+        local_only=local_only,
+    )
 
     if "stage" not in fields:
         fields["stage"] = "library"

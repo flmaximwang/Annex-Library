@@ -3,27 +3,26 @@
 from __future__ import annotations
 
 import json
-import re
 from collections import defaultdict
 from pathlib import Path
 
 from .catalog import (
-    COLLECTIONS,
     METADATA_NAME,
-    NOTE_SUFFIX,
     SUMMARY_NAME,
     Scanner,
-    bundle_depth_for,
     catalog_snapshot,
 )
+from .classifications import get_classification
+from .classifications.doi import DOI_RE as DOI
+from .classifications.isbn import (
+    ISBN_NAME,
+    ISBN_PREFIX,
+    canonical_isbn,
+    isbn_checksum_valid,
+    isbn_digits,
+)
 from .normalize import clean_tag, normalize_tag, validate_tag_syntax
-from .spec import DEFAULT_CONFIG, CatalogSpec, load_spec, parse_spec
-
-DEFAULT_SPEC = parse_spec(DEFAULT_CONFIG, source="default")
-
-DOI = re.compile(r"10\.\d{4,}/[^\s/]+(?:/[^\s/]+)*\Z", re.I)
-ISBN_NAME = re.compile(r"ISBN-([0-9]+(?:-[0-9]+)*(?:-[Xx]|[Xx])?)\Z")
-ISBN_PREFIX = re.compile(r"ISBN-([0-9]+(?:-[0-9]+)*[Xx]?)")
+from .spec import CatalogSpec, load_spec
 
 BOOK_OPTIONAL_STRINGS = {
     "publisher",
@@ -67,46 +66,6 @@ _SCALAR_FIELDS = (
 )
 
 
-def isbn_digits(value: str) -> str:
-    """Return the ISBN digits with hyphens removed and ``X`` upper-cased."""
-    return re.sub(r"\s+", "", value.replace("-", "")).upper()
-
-
-def isbn_checksum_valid(value: str) -> bool:
-    """Verify an ISBN-10 or ISBN-13 check digit (hyphens allowed)."""
-    digits = isbn_digits(value)
-    if len(digits) == 10:
-        if not digits[:9].isdigit() or digits[9] not in "0123456789X":
-            return False
-        total = sum(
-            (10 - position) * (10 if char == "X" else int(char))
-            for position, char in enumerate(digits)
-        )
-        return total % 11 == 0
-    if len(digits) == 13:
-        if not digits.isdigit():
-            return False
-        total = sum(
-            (1 if position % 2 == 0 else 3) * int(char)
-            for position, char in enumerate(digits)
-        )
-        return total % 10 == 0
-    return False
-
-
-def canonical_isbn(value: object) -> str | None:
-    """Normalise a caller-supplied ISBN or return ``None`` when it is invalid."""
-    if not isinstance(value, str):
-        return None
-    text = re.sub(r"\s+", "", value)
-    if text[:4].casefold() == "isbn":
-        text = text[4:].lstrip(":-")
-    text = text.upper()
-    if not re.fullmatch(r"[0-9]+(?:-[0-9]+)*[X]?", text):
-        return None
-    return text if isbn_checksum_valid(text) else None
-
-
 def issue(path: str, rule: str, message: str, repair: str, *, severity: str = "error") -> dict:
     return {"path": path, "rule": rule, "severity": severity, "message": message, "repair": repair}
 
@@ -121,7 +80,8 @@ def validate_metadata(
 ) -> list[dict]:
     """Validate one bundle's ``metadata.json`` object against ``spec``."""
     problems: list[dict] = []
-    spec = spec or DEFAULT_SPEC
+    if spec is None:
+        raise ValueError("spec is required")
     target = metadata_path or f"{bundle_rel}/{METADATA_NAME}"
 
     def report(rule: str, message: str, fix: str, *, severity: str = "error") -> None:
@@ -230,13 +190,11 @@ def validate_metadata(
                 f"Set {field_name} in {METADATA_NAME} to match {rule.to_json()!r}.",
             )
 
-    if collection == "ISBN" and isinstance(fields.get("isbn"), str):
-        if not isbn_checksum_valid(fields["isbn"]):
-            report(
-                "isbn.checksum",
-                f"Invalid ISBN-10 or ISBN-13 check digit: {fields['isbn']!r}",
-                "Verify the ISBN check digit and update metadata.json.",
-            )
+    problems.extend(
+        get_classification(col_spec.classification).validate_entry(
+            bundle_rel, fields, col_spec, metadata_path=target
+        )
+    )
 
     return problems
 
@@ -248,55 +206,10 @@ def check_catalog(root: Path, spec: CatalogSpec | None = None) -> tuple[set[str]
     scan = scanner.scan(files)
     problems: list[dict] = []
 
-    disabled: set[tuple[str, str]] = set()
-    for path in sorted(files):
-        collection = path.split("/", 1)[0]
-        if collection not in COLLECTIONS or spec.enabled(collection):
-            continue
-        if collection == "DOI" and path.endswith(NOTE_SUFFIX):
-            continue
-        depth = bundle_depth_for(collection, spec) or 1
-        parts = path.split("/")
-        bundle = "/".join(parts[: 1 + depth]) if len(parts) >= 1 + depth else path
-        key = (collection, bundle)
-        if key not in disabled:
-            disabled.add(key)
-            problems.append(
-                issue(
-                    bundle,
-                    "collection.disabled",
-                    f"Collection {collection} is not enabled by config.json",
-                    f"Add collections.{collection} to config.json, or move the entry out of the checkout.",
-                    severity="warning",
-                )
-            )
-
-    if spec.enabled("ISBN"):
-        isbn_groups: dict[str, set[str]] = defaultdict(set)
-        for path in files:
-            if not path.startswith("ISBN/"):
-                continue
-            parts = path.split("/")
-            if len(parts) < 2:
-                continue
-            bundle = f"ISBN/{parts[1]}"
-            prefix = ISBN_PREFIX.match(parts[1])
-            if prefix:
-                isbn_groups[prefix[1].replace("-", "").upper()].add(bundle)
-        for peers in isbn_groups.values():
-            if len(peers) > 1:
-                bundle_names = sorted(peers)
-                canonical = min((ISBN_PREFIX.match(p.split("/")[1])[0] for p in bundle_names), key=len)
-                for bundle in bundle_names:
-                    problems.append(
-                        issue(
-                            bundle,
-                            "isbn.collision",
-                            f"Multiple bundles for {canonical}: {', '.join(bundle_names)}",
-                            f"Reconcile attachments into one verified {canonical} bundle.",
-                            severity="error",
-                        )
-                    )
+    for col_spec in spec.collections.values():
+        problems.extend(
+            get_classification(col_spec.classification).check_collection(root, files, col_spec)
+        )
 
     by_identifier: dict[tuple[str, str], list[str]] = defaultdict(list)
     for entry in scan.entries:
@@ -369,9 +282,12 @@ def check_catalog(root: Path, spec: CatalogSpec | None = None) -> tuple[set[str]
         except ValueError:
             canonical_id = entry.entry_id
         if canonical_id:
-            by_identifier[entry.collection, canonical_id.casefold() if entry.collection == "DOI" else canonical_id].append(
-                entry.bundle
+            key = (
+                canonical_id.casefold()
+                if col_spec is not None and col_spec.case_insensitive
+                else canonical_id
             )
+            by_identifier[entry.collection, key].append(entry.bundle)
 
     for (collection, identifier), bundles in by_identifier.items():
         if len(bundles) > 1:

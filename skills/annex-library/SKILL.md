@@ -45,9 +45,10 @@ Always confirm the resolved checkout before any write:
 annex-lib status --library /path/to/Library
 ```
 
-The SQLite index defaults to a per-user cache and must live **outside** the
-checkout. `--index` (or `$ANNEX_LIBRARY_INDEX`) selects another path; a path
-inside the Library is a `config` error (exit 2).
+The SQLite index defaults to a per-library file (`<name>-<sha256[:12]>.sqlite3`)
+inside the per-user cache directory so multiple Libraries never collide, and it
+must live **outside** the checkout. `--index` (or `$ANNEX_LIBRARY_INDEX`)
+selects another path; a path inside the Library is a `config` error (exit 2).
 
 ### `config.json` is mandatory (schema 2)
 

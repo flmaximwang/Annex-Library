@@ -7,9 +7,11 @@ or deleting it never shows up as a catalog change.
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import math
 import os
+import re
 import sys
 import unicodedata
 from dataclasses import dataclass, field
@@ -35,8 +37,12 @@ DEFAULT_HTTP_PATH = "/mcp"
 DEFAULT_SESSION_IDLE_TIMEOUT = 1800.0
 
 
-def default_index_path() -> Path:
-    """Return the default index path, which is never inside the checkout."""
+def _cache_slug(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip(".-")[:40] or "library"
+
+
+def default_index_path(library_root: str | os.PathLike[str] | None = None) -> Path:
+    """Return the default index path, isolated per checkout when ``library_root`` is given."""
     override = os.environ.get(ENV_INDEX_PATH)
     if override:
         return Path(override).expanduser()
@@ -49,7 +55,13 @@ def default_index_path() -> Path:
         base = Path(os.environ["LOCALAPPDATA"]) / "annex-library"
     else:
         base = Path.home() / ".cache" / "annex-library"
-    return base / INDEX_FILENAME
+    if library_root is None:
+        return base / INDEX_FILENAME
+    resolved = Path(library_root).expanduser().resolve()
+    digest = hashlib.sha256(
+        str(resolved).encode("utf-8", "surrogateescape")
+    ).hexdigest()[:12]
+    return base / f"{_cache_slug(resolved.name)}-{digest}.sqlite3"
 
 
 def default_library_root() -> Path | None:
@@ -327,10 +339,11 @@ class Config:
             raise ValueError(
                 f"Library checkout path is required (pass --library or set {ENV_LIBRARY_ROOT})"
             )
-        idx = Path(index_path).expanduser() if index_path else default_index_path()
+        resolved_root = root.resolve()
+        idx = Path(index_path).expanduser() if index_path else default_index_path(resolved_root)
         watch_env = os.environ.get(ENV_WATCH, "1").strip().lower()
         watch = watch_env not in {"0", "false", "no", "off"}
-        return cls(library_root=root.resolve(), index_path=idx.resolve(), watch=watch)
+        return cls(library_root=resolved_root, index_path=idx.resolve(), watch=watch)
 
     def check(self) -> None:
         """Validate the configuration before any work is attempted."""

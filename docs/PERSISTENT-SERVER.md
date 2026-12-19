@@ -376,10 +376,14 @@ After editing the unit or environment file, run `sudo systemctl daemon-reload`
 
 ## Serving multiple Libraries
 
-Run one service per Library, each with its own `--library` path, its own
-`--index` path, and a distinct port. For example, on Linux with `systemd` user
-units, `annex-library-mcp.service` can serve the main Library on `8765` while
-`annex-library-mcp-research.service` serves a second Library on `8766`:
+Run one service per Library, each with its own `--library` path and a distinct
+port. By default the SQLite index is isolated automatically per library root in
+the user cache directory (`<name>-<sha256[:12]>.sqlite3`), so omitting
+`--index` lets multiple Libraries coexist cleanly without sharing a cache file;
+pass `--index` only when you want an explicit custom location. For example, on
+Linux with `systemd` user units, `annex-library-mcp.service` can serve the main
+Library on `8765` while `annex-library-mcp-research.service` serves a second
+Library on `8766`:
 
 ```ini
 [Unit]

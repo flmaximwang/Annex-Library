@@ -487,6 +487,63 @@ def test_default_index_path_keeps_macos_cache_location(monkeypatch):
     )
 
 
+def test_default_index_path_isolates_multiple_libraries(monkeypatch, tmp_path):
+    for var in ("ANNEX_LIBRARY_INDEX", "XDG_CACHE_HOME", "LOCALAPPDATA"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(config_mod.sys, "platform", "darwin")
+
+    lib_a = tmp_path / "a" / "Library"
+    lib_b = tmp_path / "b" / "Library"
+    lib_a.mkdir(parents=True)
+    lib_b.mkdir(parents=True)
+    symlink_a = tmp_path / "alias-library"
+    symlink_a.symlink_to(lib_a)
+
+    path_a = config_mod.default_index_path(lib_a)
+    path_b = config_mod.default_index_path(lib_b)
+    path_alias = config_mod.default_index_path(symlink_a)
+    assert path_a != path_b
+    assert path_a == path_alias
+    assert path_a.parent == Path.home() / "Library" / "Caches" / "annex-library"
+    assert path_a.name.startswith("Library-")
+    assert path_a.suffix == ".sqlite3"
+    assert len(path_a.stem.removeprefix("Library-")) == 12
+
+
+def test_default_index_path_hash_respects_override_and_sanitizes_name(monkeypatch, tmp_path):
+    monkeypatch.delenv("ANNEX_LIBRARY_INDEX", raising=False)
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    xdg = tmp_path / "cache"
+    monkeypatch.setenv("XDG_CACHE_HOME", str(xdg))
+    weird = tmp_path / "知识库"
+    weird.mkdir()
+
+    hashed = config_mod.default_index_path(weird)
+    assert hashed.parent == xdg / "annex-library"
+    assert hashed.name.startswith("library-")
+    assert hashed.suffix == ".sqlite3"
+
+    override = tmp_path / "override.sqlite3"
+    monkeypatch.setenv("ANNEX_LIBRARY_INDEX", str(override))
+    assert config_mod.default_index_path(weird) == override
+
+
+def test_config_from_env_uses_per_library_default_index(monkeypatch, tmp_path):
+    for var in ("ANNEX_LIBRARY_INDEX", "LOCALAPPDATA"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    lib = tmp_path / "Cheatsheet"
+    lib.mkdir()
+
+    cfg = config_mod.Config.from_env(library_root=lib)
+    assert cfg.index_path == config_mod.default_index_path(lib).resolve()
+    assert cfg.index_path.name.startswith("Cheatsheet-")
+
+    explicit = tmp_path / "custom.sqlite3"
+    cfg_explicit = config_mod.Config.from_env(library_root=lib, index_path=explicit)
+    assert cfg_explicit.index_path == explicit.resolve()
+
+
 # --------------------------------------------------------------------------- #
 # PowerShell UTF-8 export and shortcut fallback
 # --------------------------------------------------------------------------- #

@@ -71,6 +71,7 @@ SRC = REPO / "src"
 EXPECTED_VERSION = "0.5.0"
 EXPECTED_TOOLS = {
     "annex-lib-search",
+    "annex-lib-tags",
     "annex-lib-attachments",
     "annex-lib-check",
     "annex-lib-save",
@@ -1337,7 +1338,7 @@ def test_live_mcp_sessions_initialize_list_tools_and_search(manager: IndexManage
                 tools = await first.list_tools()
                 names = {tool.name for tool in tools.tools}
                 assert names == EXPECTED_TOOLS
-                assert len(names) == 6
+                assert len(names) == len(EXPECTED_TOOLS)
                 assert all(name.startswith("annex-lib-") for name in names)
 
                 first_search = await _call_tool(first, "annex-lib-search", {"title": "heme"})

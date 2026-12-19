@@ -16,6 +16,7 @@ from .catalog import (
     bundle_depth_for,
     catalog_snapshot,
 )
+from .normalize import clean_tag, normalize_tag, validate_tag_syntax
 from .spec import DEFAULT_CONFIG, CatalogSpec, load_spec, parse_spec
 
 DEFAULT_SPEC = parse_spec(DEFAULT_CONFIG, source="default")
@@ -123,8 +124,8 @@ def validate_metadata(
     spec = spec or DEFAULT_SPEC
     target = metadata_path or f"{bundle_rel}/{METADATA_NAME}"
 
-    def report(rule: str, message: str, fix: str) -> None:
-        problems.append(issue(target, rule, message, fix, severity="error"))
+    def report(rule: str, message: str, fix: str, *, severity: str = "error") -> None:
+        problems.append(issue(target, rule, message, fix, severity=severity))
 
     col_spec = spec.collection(collection)
     if col_spec is None:
@@ -177,6 +178,39 @@ def validate_metadata(
                 f"{key} must be a list of nonempty strings",
                 f"Write {key} as a JSON array of strings in {METADATA_NAME}.",
             )
+
+    if "tags" in fields and isinstance(fields["tags"], list):
+        seen_tags: set[str] = set()
+        for item in fields["tags"]:
+            # Blank and non-string items are already reported as metadata.type.tags.
+            if not isinstance(item, str) or not item.strip():
+                continue
+            reason = validate_tag_syntax(item)
+            if reason is not None:
+                report(
+                    "metadata.tags.invalid",
+                    f"Invalid tag {item!r}: {reason}",
+                    f"Use hierarchical tags like 'Projects/4N课题' in {METADATA_NAME}.",
+                )
+                continue
+            canonical = clean_tag(item)
+            if item != canonical:
+                report(
+                    "metadata.tags.noncanonical",
+                    f"Tag {item!r} is not canonical; use {canonical!r}",
+                    f"Remove extra whitespace around or inside tag segments in {METADATA_NAME}.",
+                    severity="warning",
+                )
+            key = normalize_tag(item)
+            if key in seen_tags:
+                report(
+                    "metadata.tags.duplicate",
+                    f"Duplicate tag {item!r} (normalised {key!r})",
+                    f"Keep one copy of each tag in {METADATA_NAME}.",
+                    severity="warning",
+                )
+            else:
+                seen_tags.add(key)
 
     if "sources" in fields and not isinstance(fields["sources"], dict):
         report(

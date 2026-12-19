@@ -23,6 +23,7 @@ from .tools import (
     annex_lib_locate_attachments,
     annex_lib_save,
     annex_lib_search,
+    annex_lib_tags,
 )
 
 JsonType = Literal["string", "integer", "number", "boolean", "array", "object"]
@@ -95,7 +96,8 @@ TOOLS: tuple[ToolSpec, ...] = (
         title="Search the Annex Library",
         description=(
             "Search catalog records by exact DOI, exact ISBN, title keywords, coauthor surname, "
-            "inclusive captured date range, exact tags combined with AND, collection "
+            "inclusive captured date range, hierarchical tags combined with AND (subtree "
+            "matching by default; set exact_tags=true for exact matching), collection "
             "or free text. ISBN matching is hyphen- and space-insensitive, and free text also "
             "matches stored identifier values such as ISBN. Returns works grouped by work_id with "
             "the directly matched entry_id, each version's archive locator (summary.md and "
@@ -112,8 +114,17 @@ TOOLS: tuple[ToolSpec, ...] = (
                 "tags",
                 "array",
                 items="string",
-                description="Exact tag; repeat the flag to require several tags (AND).",
+                description=(
+                    "Tag or hierarchical tag prefix; repeat the flag to require several tags (AND). "
+                    "Matches the tag and its descendants unless exact_tags=true."
+                ),
                 nullable=True,
+            ),
+            Param(
+                "exact_tags",
+                "boolean",
+                default=False,
+                description="Match tags strictly without including descendant tags.",
             ),
             Param(
                 "captured_from",
@@ -150,6 +161,31 @@ TOOLS: tuple[ToolSpec, ...] = (
             ),
         ),
         handler=annex_lib_search,
+    ),
+    ToolSpec(
+        name="annex-lib-tags",
+        title="List hierarchical tags and counts",
+        description=(
+            "List the hierarchical tag tree with direct and subtree entry counts. Tags use '/' "
+            "separators; set prefix to limit the result to the subtree rooted at that tag and "
+            "collection to filter by collection."
+        ),
+        schema_name="tags_tool",
+        params=(
+            Param(
+                "prefix",
+                "string",
+                nullable=True,
+                description="Filter to the tag subtree rooted at this prefix.",
+            ),
+            Param(
+                "collection",
+                "string",
+                nullable=True,
+                description="Collection name (or comma-separated list).",
+            ),
+        ),
+        handler=annex_lib_tags,
     ),
     ToolSpec(
         name="annex-lib-attachments",

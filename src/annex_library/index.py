@@ -42,9 +42,9 @@ from .catalog import (
     catalog_snapshot,
     head_revision,
 )
-from .normalize import normalize_doi, normalize_tag, normalize_text
+from .normalize import clean_tag, normalize_doi, normalize_tag, normalize_text, validate_tag_syntax
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -559,6 +559,7 @@ class Query:
     title: str | None = None
     author: str | None = None
     tags: Sequence[str] = ()
+    exact_tags: bool = False
     captured_from: str | None = None
     captured_to: str | None = None
     collection: str | None = None
@@ -607,10 +608,18 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
             params.append(f"%{term}%")
     if query.tags:
         for tag in query.tags:
-            clauses.append(
-                "EXISTS (SELECT 1 FROM entry_tags t WHERE t.entry_id = idx.id AND t.tag_norm = ?)"
-            )
-            params.append(normalize_tag(tag))
+            normalized = normalize_tag(tag)
+            if query.exact_tags:
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM entry_tags t WHERE t.entry_id = idx.id AND t.tag_norm = ?)"
+                )
+                params.append(normalized)
+            else:
+                clauses.append(
+                    "EXISTS (SELECT 1 FROM entry_tags t WHERE t.entry_id = idx.id AND "
+                    "(t.tag_norm = ? OR (t.tag_norm >= ? AND t.tag_norm < ?)))"
+                )
+                params.extend([normalized, normalized + "/", normalized + "0"])
     if query.captured_from:
         clauses.append("idx.captured_date IS NOT NULL AND idx.captured_date >= ?")
         params.append(query.captured_from)
@@ -708,6 +717,7 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
             "title": query.title,
             "author": query.author,
             "tags": list(query.tags),
+            "exact_tags": query.exact_tags,
             "captured_from": query.captured_from,
             "captured_to": query.captured_to,
             "collection": query.collection,
@@ -715,6 +725,137 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
         },
     }
     return results, summary
+
+
+def list_tags(
+    index: Index,
+    *,
+    prefix: str | None = None,
+    collection: str | None = None,
+) -> dict:
+    """List the hierarchical tag tree with direct and subtree entry counts."""
+    collections = (
+        [part.strip() for part in collection.split(",") if part.strip()]
+        if collection
+        else []
+    )
+    sql = "SELECT id, collection, tags_json FROM entries"
+    params: list[object] = []
+    if collections:
+        sql += " WHERE collection IN (" + ",".join("?" * len(collections)) + ")"
+        params.extend(collections)
+    sql += " ORDER BY id"
+    rows = index.conn.execute(sql, params).fetchall()
+
+    nodes: dict[tuple[str, ...], dict] = {}
+    children: dict[tuple[str, ...], list[tuple[str, ...]]] = {}
+    tagged_entry_ids: set[int] = set()
+
+    for row in rows:
+        entry_id = row["id"]
+        try:
+            raw_tags = json.loads(row["tags_json"])
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(raw_tags, list):
+            continue
+        for raw_tag in raw_tags:
+            if not isinstance(raw_tag, str) or validate_tag_syntax(raw_tag) is not None:
+                continue
+            cleaned = clean_tag(raw_tag)
+            display_segments = cleaned.split("/")
+            parent_key: tuple[str, ...] = ()
+            parent_path = ""
+            for display in display_segments:
+                key = parent_key + (normalize_tag(display),)
+                if key not in nodes:
+                    path = f"{parent_path}/{display}" if parent_path else display
+                    nodes[key] = {"name": display, "path": path, "direct": set()}
+                    children.setdefault(parent_key, []).append(key)
+                parent_key = key
+                parent_path = nodes[key]["path"]
+            nodes[parent_key]["direct"].add(entry_id)
+            tagged_entry_ids.add(entry_id)
+
+    totals: dict[tuple[str, ...], set[int]] = {}
+
+    def total_ids(key: tuple[str, ...]) -> set[int]:
+        if key in totals:
+            return totals[key]
+        ids = set(nodes[key]["direct"])
+        for child in children.get(key, ()):
+            ids |= total_ids(child)
+        totals[key] = ids
+        return ids
+
+    def sorted_children(key: tuple[str, ...]) -> list[tuple[str, ...]]:
+        return sorted(
+            children.get(key, ()),
+            key=lambda child: (
+                nodes[child]["name"].casefold(),
+                nodes[child]["name"],
+                nodes[child]["path"],
+            ),
+        )
+
+    def render_node(key: tuple[str, ...]) -> dict:
+        node = nodes[key]
+        return {
+            "name": node["name"],
+            "path": node["path"],
+            "direct_count": len(node["direct"]),
+            "total_count": len(total_ids(key)),
+            "children": [render_node(child) for child in sorted_children(key)],
+        }
+
+    def flat_entry(key: tuple[str, ...]) -> dict:
+        return {
+            "tag": nodes[key]["path"],
+            "direct_count": len(nodes[key]["direct"]),
+            "total_count": len(total_ids(key)),
+            "depth": len(key),
+        }
+
+    cleaned_prefix: str | None = None
+    prefix_key: tuple[str, ...] | None = None
+    if prefix:
+        cleaned_prefix = (
+            clean_tag(prefix) if validate_tag_syntax(prefix) is None else prefix.strip()
+        )
+        prefix_key = tuple(normalize_tag(prefix).split("/"))
+
+    if prefix_key is not None:
+        if prefix_key in nodes:
+            subtree_keys: list[tuple[str, ...]] = []
+
+            def collect(key: tuple[str, ...]) -> None:
+                subtree_keys.append(key)
+                for child in children.get(key, ()):
+                    collect(child)
+
+            collect(prefix_key)
+            tree_nodes = [render_node(prefix_key)]
+            flat_keys = subtree_keys
+            total_tagged_entries = len(total_ids(prefix_key))
+        else:
+            tree_nodes = []
+            flat_keys = []
+            total_tagged_entries = 0
+    else:
+        tree_nodes = [render_node(key) for key in sorted_children(())]
+        flat_keys = list(nodes.keys())
+        total_tagged_entries = len(tagged_entry_ids)
+
+    flat_keys.sort(key=lambda key: (nodes[key]["path"].casefold(), nodes[key]["path"]))
+    flat_tags = [flat_entry(key) for key in flat_keys]
+    return {
+        "prefix": cleaned_prefix,
+        "collection": collection,
+        "total_unique_tags": len(flat_tags),
+        "total_tagged_entries": total_tagged_entries,
+        "tree": tree_nodes,
+        "tags": flat_tags,
+    }
 
 
 def _row_to_dict(index: Index, row: sqlite3.Row, include_local: bool) -> dict:

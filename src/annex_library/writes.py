@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import fcntl
 import hashlib
 import json
 import os
@@ -26,6 +25,7 @@ from .catalog import (
     catalog_scope,
 )
 from .index import lookup_by_path
+from .locking import locked
 from .metadata_extract import extract_metadata
 from .normalize import normalize_doi, parse_iso_date
 from .refresh import IndexManager
@@ -134,8 +134,7 @@ def execute_write(
     except (ValueError, TypeError) as exc:
         raise WriteError("invalid_argument", "The request must contain JSON-compatible values") from exc
 
-    with (git_dir / "annex-library-write.lock").open("a+b") as lock, manager._lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with (git_dir / "annex-library-write.lock").open("a+b") as lock, manager._lock, locked(lock):
         replay = _committed(root, request_key, payload_digest)
         if replay is not None:
             return _publish(manager, replay, replayed=True)

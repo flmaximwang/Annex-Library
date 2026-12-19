@@ -292,4 +292,18 @@ def clone_fixture(source: Path, target: Path) -> Path:
     if target.exists():
         shutil.rmtree(target)
     shutil.copytree(source, target, symlinks=True)
+    # git-annex caches the inode of ``.git/annex/sentinal`` in
+    # ``sentinal.cache`` to detect repositories that moved or were copied.
+    # On Windows a recreated sentinel makes the clean filter annex files
+    # that ``annex.largefiles=nothing`` excludes. Hard-linking the sentinel
+    # keeps its identity stable across fixture clones.
+    sentinel = source / ".git" / "annex" / "sentinal"
+    cloned = target / ".git" / "annex" / "sentinal"
+    if sentinel.exists() and cloned.exists():
+        try:
+            cloned.unlink()
+            os.link(sentinel, cloned)
+        except OSError:
+            if not cloned.exists():
+                shutil.copy2(sentinel, cloned)
     return target

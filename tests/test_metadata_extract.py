@@ -175,7 +175,10 @@ def test_git_annex_pointer_file_is_not_present(tmp_path: Path) -> None:
 
 def test_dangling_symlink_is_not_present(tmp_path: Path) -> None:
     link = tmp_path / "dangling.pdf"
-    link.symlink_to(tmp_path / "missing-target.pdf")
+    try:
+        link.symlink_to(tmp_path / "missing-target.pdf")
+    except OSError as exc:
+        pytest.skip(f"cannot create symlinks in this environment: {exc}")
 
     result = extract_pdf_local(link)
 

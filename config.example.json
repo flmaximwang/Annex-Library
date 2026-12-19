@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "format": {
     "doi": "^10\\.\\d{4,}/[^\\s/]+(?:/[^\\s/]+)*$",
     "isbn": "^(?:97[89][- ]?)?(?:\\d[- ]?){9}[\\dXx]$",
@@ -12,6 +12,9 @@
     "DOI": {
       "bundle": "DOI-{doi}",
       "entry_id": "DOI-{doi}",
+      "classification": "doi",
+      "kind": "paper",
+      "case_insensitive": true,
       "encode": {
         "doi": [
           ["/", "_"],
@@ -44,6 +47,8 @@
     "ISBN": {
       "bundle": "ISBN-{isbn}",
       "entry_id": "ISBN-{isbn}",
+      "classification": "isbn",
+      "kind": "book",
       "required": [
         "isbn",
         "title",
@@ -66,6 +71,9 @@
     "Misc": {
       "bundle": "{id}",
       "entry_id": "{id}",
+      "auto_id": "utc_timestamp",
+      "assets_dir": "assets",
+      "kind": "misc-note",
       "required": [
         "id",
         "title",
@@ -88,6 +96,9 @@
     "SelfHosted": {
       "bundle": "{id}",
       "entry_id": "{id}",
+      "auto_id": "utc_timestamp",
+      "assets_dir": "assets",
+      "kind": "document",
       "required": [
         "id",
         "title",
@@ -111,6 +122,8 @@
     "Bilibili": {
       "bundle": "{video_id}/{author}_{published}_*",
       "entry_id": "{video_id}",
+      "assets_dir": "assets",
+      "kind": "video-summary",
       "required": [
         "video_id",
         "title",
@@ -136,6 +149,8 @@
     "YouTube": {
       "bundle": "{video_id}/{author}_{published}_*",
       "entry_id": "{video_id}",
+      "assets_dir": "assets",
+      "kind": "video-summary",
       "required": [
         "video_id",
         "title",
@@ -161,6 +176,8 @@
     "Vimeo": {
       "bundle": "{video_id}/{author}_{published}_*",
       "entry_id": "{video_id}",
+      "assets_dir": "assets",
+      "kind": "video-summary",
       "encode": {
         "published": [
           "unknown",

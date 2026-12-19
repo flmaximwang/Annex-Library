@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "format": {
     "doi": "^10\\.\\d{4,}/[^\\s/]+(?:/[^\\s/]+)*$",
     "isbn": "^(?:97[89][- ]?)?(?:\\d[- ]?){9}[\\dXx]$",
@@ -12,6 +12,8 @@
     "Vimeo": {
       "bundle": "{video_id}/{author}_{published}_*",
       "entry_id": "{video_id}",
+      "assets_dir": "assets",
+      "kind": "video-summary",
       "encode": {
         "published": [
           "unknown",

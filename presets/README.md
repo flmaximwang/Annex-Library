@@ -1,27 +1,31 @@
 # Catalog presets
 
-One file per collection, derived from `config.example.json`:
+One file per built-in collection, derived from `config.example.json` (`"schema": 2`):
 
-| File | Enables |
-| --- | --- |
-| `DOI.json` | DOI papers (`DOI/DOI-<doi>/`) |
-| `ISBN.json` | ISBN books (`ISBN/ISBN-<isbn>/`) |
-| `Misc.json` | Misc notes (`Misc/<UTC timestamp>/`) |
-| `SelfHosted.json` | Self-hosted documents (`SelfHosted/<id>/`) |
-| `Bilibili.json` | Bilibili videos (`Bilibili/<video_id>/<author>_<published>_*/`) |
-| `YouTube.json` | YouTube videos (`YouTube/<video_id>/<author>_<published>_*/`) |
-| `Vimeo.json` | Vimeo videos (`Vimeo/<video_id>/<author>_<published>_*/`) |
+| File | Explicit schema-2 settings | Enables |
+| --- | --- | --- |
+| `DOI.json` | `classification: "doi"`, `kind: "paper"`, `case_insensitive: true` | DOI papers (`DOI/DOI-<doi>/`) |
+| `ISBN.json` | `classification: "isbn"`, `kind: "book"` | ISBN books (`ISBN/ISBN-<isbn>/`) |
+| `Misc.json` | `auto_id: "utc_timestamp"`, `assets_dir: "assets"`, `kind: "misc-note"` | Misc notes (`Misc/<UTC timestamp>/`) |
+| `SelfHosted.json` | `auto_id: "utc_timestamp"`, `assets_dir: "assets"`, `kind: "document"` | Self-hosted documents (`SelfHosted/<id>/`) |
+| `Bilibili.json` | `assets_dir: "assets"`, `kind: "video-summary"` | Bilibili videos (`Bilibili/<video_id>/<author>_<published>_*/`) |
+| `YouTube.json` | `assets_dir: "assets"`, `kind: "video-summary"` | YouTube videos (`YouTube/<video_id>/<author>_<published>_*/`) |
+| `Vimeo.json` | `assets_dir: "assets"`, `kind: "video-summary"` | Vimeo videos (`Vimeo/<video_id>/<author>_<published>_*/`) |
 
-Each file is a complete `config.json`: it carries `"schema": 1`, the shared project-level `"format"` rules, and its single `"collections"` entry (so every other collection is disabled). Copy it to the root of a Library for a single-collection checkout:
+Each file is a complete schema-2 `config.json`: it carries `"schema": 2`, the shared project-level `"format"` rules, and its single `"collections"` entry with the explicit schema-2 keys (`classification`, `auto_id`, `assets_dir`, `kind`, `case_insensitive`). Collection names that are not listed under `"collections"` are simply not configured. Copy a preset to the root of a Library for a single-collection checkout:
 
 ```sh
 cp presets/DOI.json /path/to/Library/config.json
 annex-lib check --library /path/to/Library
 ```
 
+## Templates for custom collections
+
+Because every preset is a complete, valid schema-2 config, it also serves as a template for a custom collection. In `config.json` you may use arbitrary safe directory names as collection names (for example `Cheatsheet` or `Ops`) and adjust the collection's `bundle`, `entry_id`, `auto_id`, `assets_dir`, `kind`, `required`, `format`, and other keys. See [`migration/config/1-to-2/README.md`](../migration/config/1-to-2/README.md#custom-collection-example) for a complete custom-collection example.
+
 ## Combining presets
 
-To accept several collections, merge `"collections"` from the selected presets alongside `"schema": 1` and `"format"`, e.g. with `jq`:
+To accept several collections, merge `"collections"` from the selected presets alongside `"schema": 2` and `"format"`, e.g. with `jq`:
 
 ```sh
 jq -s '{
@@ -31,6 +35,6 @@ jq -s '{
 }' presets/DOI.json presets/Bilibili.json > /path/to/Library/config.json
 ```
 
-For a checkout that accepts all seven collections, copy `config.example.json` instead. `tests/test_presets.py` keeps every preset in sync with `config.example.json`.
+For a checkout that accepts all seven built-in collections, copy `config.example.json` instead. `tests/test_presets.py` and `tests/test_migration_1_to_2.py` keep every preset in sync with `config.example.json`.
 
-See [`docs/CATALOG-CONFIG.md`](../docs/CATALOG-CONFIG.md) for the keys, format rules, templates, and error behavior.
+See [`docs/CATALOG-CONFIG.md`](../docs/CATALOG-CONFIG.md) for the keys, format rules, templates, and error behavior, and [`migration/config/1-to-2/README.md`](../migration/config/1-to-2/README.md) when upgrading a schema-1 config.

@@ -1,5 +1,5 @@
 {
-  "schema": 1,
+  "schema": 2,
   "format": {
     "doi": "^10\\.\\d{4,}/[^\\s/]+(?:/[^\\s/]+)*$",
     "isbn": "^(?:97[89][- ]?)?(?:\\d[- ]?){9}[\\dXx]$",
@@ -12,6 +12,9 @@
     "DOI": {
       "bundle": "DOI-{doi}",
       "entry_id": "DOI-{doi}",
+      "classification": "doi",
+      "kind": "paper",
+      "case_insensitive": true,
       "encode": {
         "doi": [
           ["/", "_"],

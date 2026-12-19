@@ -142,7 +142,7 @@ def _run(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
     env.setdefault("GIT_AUTHOR_EMAIL", "fixture@example.test")
     env.setdefault("GIT_COMMITTER_NAME", "fixture")
     env.setdefault("GIT_COMMITTER_EMAIL", "fixture@example.test")
-    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, env=env)
+    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", env=env)
     if check and proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr}\n{proc.stdout}")
     return proc
@@ -281,6 +281,7 @@ def drop_annex_content(root: Path, rel_path: str) -> None:
         cwd=str(root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git annex drop failed: {proc.stderr}")

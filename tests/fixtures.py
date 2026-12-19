@@ -7,10 +7,12 @@ against actual Git/annex behaviour instead of mocks.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 GIT_ANEX_ATTRS = """\
@@ -18,6 +20,17 @@ GIT_ANEX_ATTRS = """\
 *.pdf annex.largefiles=anything
 *.png annex.largefiles=anything
 """
+
+
+def is_windows_symlink_privilege_error(exc: BaseException) -> bool:
+    """True only when Windows denied a symlink for lack of privilege."""
+    if sys.platform != "win32" or not isinstance(exc, OSError):
+        return False
+    return getattr(exc, "winerror", None) == 1314 or exc.errno in (
+        errno.EPERM,
+        errno.EACCES,
+    )
+
 
 WILEY_META = {
     "doi": "10.1002/smll.202311661",
@@ -142,7 +155,7 @@ def _run(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
     env.setdefault("GIT_AUTHOR_EMAIL", "fixture@example.test")
     env.setdefault("GIT_COMMITTER_NAME", "fixture")
     env.setdefault("GIT_COMMITTER_EMAIL", "fixture@example.test")
-    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, env=env)
+    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, encoding="utf-8", env=env)
     if check and proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr}\n{proc.stdout}")
     return proc
@@ -292,6 +305,7 @@ def drop_annex_content(root: Path, rel_path: str) -> None:
         cwd=str(root),
         capture_output=True,
         text=True,
+        encoding="utf-8",
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git annex drop failed: {proc.stderr}")
@@ -303,4 +317,18 @@ def clone_fixture(source: Path, target: Path) -> Path:
     if target.exists():
         shutil.rmtree(target)
     shutil.copytree(source, target, symlinks=True)
+    # git-annex caches the inode of ``.git/annex/sentinal`` in
+    # ``sentinal.cache`` to detect repositories that moved or were copied.
+    # On Windows a recreated sentinel makes the clean filter annex files
+    # that ``annex.largefiles=nothing`` excludes. Hard-linking the sentinel
+    # keeps its identity stable across fixture clones.
+    sentinel = source / ".git" / "annex" / "sentinal"
+    cloned = target / ".git" / "annex" / "sentinal"
+    if sentinel.exists() and cloned.exists():
+        try:
+            cloned.unlink()
+            os.link(sentinel, cloned)
+        except OSError:
+            if not cloned.exists():
+                shutil.copy2(sentinel, cloned)
     return target

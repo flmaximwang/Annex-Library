@@ -240,7 +240,9 @@ def _assert_unauthorized(response: Any) -> None:
 
 
 def _git(root: Path, *args: str) -> str:
-    return subprocess.check_output(["git", "-C", str(root), *args], text=True).strip()
+    return subprocess.check_output(
+        ["git", "-C", str(root), *args], text=True, encoding="utf-8"
+    ).strip()
 
 
 class _FakeUvicornServer:
@@ -1110,6 +1112,7 @@ def test_cli_import_does_not_load_mcp_uvicorn_or_starlette() -> None:
         env={**os.environ, "PYTHONPATH": str(SRC)},
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=30,
     )
     assert completed.returncode == 0, completed.stderr
@@ -1801,6 +1804,7 @@ def test_subprocess_cli_serves_bearer_auth_and_shuts_down_without_leaking_token(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
     )
     stdout = ""
     stderr = ""

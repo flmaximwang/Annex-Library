@@ -58,7 +58,12 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     env.setdefault("GIT_COMMITTER_NAME", "fixture")
     env.setdefault("GIT_COMMITTER_EMAIL", "fixture@example.test")
     proc = subprocess.run(
-        ["git", *args], cwd=str(cwd), capture_output=True, text=True, env=env
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr}\n{proc.stdout}")

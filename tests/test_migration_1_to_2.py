@@ -622,6 +622,7 @@ def test_script_is_executable_and_cli_works_as_subprocess(tmp_path: Path) -> Non
         [sys.executable, str(SCRIPT_PATH), str(config_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert completed.returncode == 0, completed.stderr
@@ -634,6 +635,7 @@ def test_script_is_executable_and_cli_works_as_subprocess(tmp_path: Path) -> Non
         [sys.executable, str(SCRIPT_PATH), str(config_path)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
     assert completed.returncode != 0

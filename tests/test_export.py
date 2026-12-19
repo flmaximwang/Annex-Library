@@ -8,6 +8,7 @@ import json
 import os
 import struct
 import subprocess
+import sys
 from pathlib import Path, PosixPath
 from unittest import mock
 
@@ -28,7 +29,11 @@ from annex_library.index import Index
 from annex_library.refresh import IndexManager
 from annex_library.tools import annex_lib_search
 
-from tests.fixtures import clone_fixture, drop_annex_content
+from tests.fixtures import (
+    clone_fixture,
+    drop_annex_content,
+    is_windows_symlink_privilege_error,
+)
 
 WILEY_DOI = "10.1002/smll.202311661"
 WORK_ID = "travaglini-conductive-heme-nanowires"
@@ -52,6 +57,28 @@ _INDEX_COUNTER = itertools.count()
 
 def _read_manifest(dest: Path) -> dict:
     return json.loads((dest / MANIFEST_NAME).read_text(encoding="utf-8"))
+
+
+def _skip_if_windows_symlink_denied(exc: OSError) -> None:
+    if sys.platform == "win32" and is_windows_symlink_privilege_error(exc):
+        pytest.skip(f"Windows symlink privilege unavailable: {exc}")
+
+
+def _export_with_symlinks(*args, **kwargs) -> dict:
+    try:
+        return export_search_results(*args, **kwargs)
+    except OSError as exc:
+        if kwargs.get("link_mode") == "symlink":
+            _skip_if_windows_symlink_denied(exc)
+        raise
+
+
+def _symlink_or_skip(*args, **kwargs) -> None:
+    try:
+        os.symlink(*args, **kwargs)
+    except OSError as exc:
+        _skip_if_windows_symlink_denied(exc)
+        raise
 
 
 def _payload_for(library: Path, tmp_path: Path, **kwargs) -> dict:
@@ -134,7 +161,12 @@ def _git(cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProce
     env.setdefault("GIT_COMMITTER_NAME", "fixture")
     env.setdefault("GIT_COMMITTER_EMAIL", "fixture@example.test")
     proc = subprocess.run(
-        ["git", *args], cwd=str(cwd), capture_output=True, text=True, env=env
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
     )
     if check and proc.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr}\n{proc.stdout}")
@@ -158,7 +190,7 @@ def test_symlink_export_links_only_matched_version(
 
     lib_root = fixture_library.resolve()
     dest = tmp_path / "Export"
-    summary = export_search_results(
+    summary = _export_with_symlinks(
         fixture_library, payload, dest, link_mode="symlink"
     )
 
@@ -230,7 +262,7 @@ def test_symlink_export_follows_matched_version_for_preprint(
     assert payload["works"][0]["matched_version"] == ARXIV_ENTRY_ID
 
     dest = tmp_path / "Export"
-    summary = export_search_results(
+    summary = _export_with_symlinks(
         fixture_library, payload, dest, link_mode="symlink"
     )
 
@@ -252,7 +284,7 @@ def test_symlink_export_multiple_works(
     assert len(payload["works"]) == 2
 
     dest = tmp_path / "Export"
-    summary = export_search_results(
+    summary = _export_with_symlinks(
         fixture_library, payload, dest, link_mode="symlink"
     )
 
@@ -290,7 +322,7 @@ def test_export_falls_back_to_first_version_when_matched_version_is_missing(
     }
 
     dest = tmp_path / "Export"
-    summary = export_search_results(lib, payload, dest, link_mode="symlink")
+    summary = _export_with_symlinks(lib, payload, dest, link_mode="symlink")
 
     assert summary["managed_paths"] == ["DOI/first"]
     assert (dest / "DOI" / "first").is_symlink()
@@ -318,7 +350,7 @@ def test_filename_sanitization_and_collision_disambiguation(tmp_path: Path) -> N
         (lib / version["bundle"]).mkdir(parents=True)
 
     dest = tmp_path / "Export"
-    summary = export_search_results(
+    summary = _export_with_symlinks(
         lib, _synthetic_payload(versions), dest, link_mode="symlink"
     )
 
@@ -704,7 +736,7 @@ def test_missing_annex_attachment_is_reported_honestly(
     payload = _payload_for(library, tmp_path, doi=WILEY_DOI)
 
     dest = tmp_path / "Export"
-    summary = export_search_results(library, payload, dest, link_mode="symlink")
+    summary = _export_with_symlinks(library, payload, dest, link_mode="symlink")
 
     link = dest / "DOI" / WILEY_ENTRY_ID
     assert link.is_symlink()
@@ -744,7 +776,7 @@ def test_non_annex_attachments_are_probed_on_disk(tmp_path: Path) -> None:
     )
     payload = _synthetic_payload([version])
     dest = tmp_path / "Export"
-    summary = export_search_results(lib, payload, dest, link_mode="symlink")
+    summary = _export_with_symlinks(lib, payload, dest, link_mode="symlink")
 
     manifest = _read_manifest(dest)
     entry = manifest["entries"][0]
@@ -967,7 +999,7 @@ def test_sync_refreshes_links_preserves_user_files_and_prunes_dirs(
     isbn_link_rel = f"ISBN/{isbn_version['entry_id']}"
 
     dest = tmp_path / "Export"
-    first = export_search_results(
+    first = _export_with_symlinks(
         fixture_library, wiley_payload, dest, link_mode="symlink"
     )
     assert first["managed_paths"] == [f"DOI/{WILEY_ENTRY_ID}"]
@@ -980,7 +1012,7 @@ def test_sync_refreshes_links_preserves_user_files_and_prunes_dirs(
     personal_file = personal / "keep.md"
     personal_file.write_text("personal", encoding="utf-8")
 
-    second = export_search_results(
+    second = _export_with_symlinks(
         fixture_library, isbn_payload, dest, sync=True, link_mode="symlink"
     )
 
@@ -1001,11 +1033,11 @@ def test_sync_preserves_user_file_inside_collection_directory(
 ) -> None:
     payload = annex_lib_search(manager, doi=WILEY_DOI)
     dest = tmp_path / "Export"
-    export_search_results(fixture_library, payload, dest, link_mode="symlink")
+    _export_with_symlinks(fixture_library, payload, dest, link_mode="symlink")
     user_file = dest / "DOI" / "my-note.txt"
     user_file.write_text("mine", encoding="utf-8")
 
-    summary = export_search_results(
+    summary = _export_with_symlinks(
         fixture_library, payload, dest, sync=True, link_mode="symlink"
     )
 
@@ -1086,7 +1118,7 @@ def test_sync_rejects_symlink_manifest(
     outside.write_text(
         json.dumps({"schema": 1, "managed_paths": []}), encoding="utf-8"
     )
-    os.symlink(str(outside), str(dest / MANIFEST_NAME))
+    _symlink_or_skip(str(outside), str(dest / MANIFEST_NAME))
 
     with pytest.raises(ExportError) as error:
         export_search_results(fixture_library, payload, dest, sync=True)
@@ -1105,7 +1137,7 @@ def test_sync_rejects_parent_symlink_escaping_destination(
     outside.mkdir()
     victim = outside / "victim.txt"
     victim.write_text("victim", encoding="utf-8")
-    os.symlink(str(outside), str(dest / "escape"))
+    _symlink_or_skip(str(outside), str(dest / "escape"))
     (dest / MANIFEST_NAME).write_text(
         json.dumps({"schema": 1, "managed_paths": ["escape/victim.txt"]}),
         encoding="utf-8",
@@ -1126,7 +1158,7 @@ def test_sync_rejects_regular_non_lnk_file_before_deleting_anything(
     dest = tmp_path / "Export"
     (dest / "DOI").mkdir(parents=True)
     old_link = dest / "DOI" / "old-link"
-    os.symlink(str(tmp_path / "somewhere"), str(old_link))
+    _symlink_or_skip(str(tmp_path / "somewhere"), str(old_link))
     precious = dest / "DOI" / "data.txt"
     precious.write_text("precious", encoding="utf-8")
     (dest / MANIFEST_NAME).write_text(
@@ -1174,7 +1206,7 @@ def test_manifest_write_is_atomic_and_cleans_temp_files(
 ) -> None:
     payload = annex_lib_search(manager, doi=WILEY_DOI)
     dest = tmp_path / "Export"
-    export_search_results(fixture_library, payload, dest, link_mode="symlink")
+    _export_with_symlinks(fixture_library, payload, dest, link_mode="symlink")
     assert {item.name for item in dest.iterdir()} == {"DOI", MANIFEST_NAME}
     assert _read_manifest(dest)["schema"] == EXPORT_SCHEMA_VERSION
 
@@ -1183,7 +1215,7 @@ def test_manifest_write_is_atomic_and_cleans_temp_files(
         export_mod.os, "replace", side_effect=OSError("simulated failure")
     ):
         with pytest.raises(OSError):
-            export_search_results(
+            _export_with_symlinks(
                 fixture_library, payload, failing_dest, link_mode="symlink"
             )
 

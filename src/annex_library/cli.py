@@ -1,6 +1,6 @@
 """The ``annex-lib`` command line.
 
-One invocation runs exactly one tool (or ``status``) against one Library
+One invocation runs exactly one tool (or ``status`` / ``rebuild``) against one Library
 checkout, writes one document to stdout and exits. The default document is the
 agent-friendly JSON payload; ``search --fmt table`` renders the same results as
 a human-readable table. There is no watchdog: the selected tool performs its own
@@ -8,7 +8,7 @@ freshness check, the manager is closed and the process ends.
 
 The subcommands and their flags come from :mod:`annex_library.tool_table`, the
 same table that registers the MCP tools, so the two surfaces cannot drift.
-Only ``status``, the search output format (``--fmt``/``--keys``) and the two
+Only ``status``, ``rebuild``, the search output format (``--fmt``/``--keys``) and the two
 payload conveniences (``@file`` and ``-`` for stdin) are CLI-specific.
 """
 
@@ -89,7 +89,7 @@ def _subparsers(parser: argparse.ArgumentParser) -> argparse._SubParsersAction:
 
 
 def build_parser(prog: str = "annex-lib") -> argparse.ArgumentParser:
-    """Build the full CLI parser from the shared tool table plus ``status``."""
+    """Build the full CLI parser from the shared tool table plus ``status`` and ``rebuild``."""
     common = _common_parser()
     parser = build_cli_parser(prog, common=common, parser_class=_JSONArgumentParser)
     parser.add_argument("--version", action="version", version=__version__)
@@ -100,6 +100,12 @@ def build_parser(prog: str = "annex-lib") -> argparse.ArgumentParser:
         parents=[common],
         help="Print the index status",
         description="Report the resolved Library, index and freshness status.",
+    )
+    subparsers.add_parser(
+        "rebuild",
+        parents=[common],
+        help="Force a full rebuild of the SQLite index",
+        description="Force a full rescan and atomic rebuild of the SQLite index, then print status.",
     )
     search_parser = subparsers.choices["search"]
     search_parser.add_argument(
@@ -311,6 +317,12 @@ def run(namespace: argparse.Namespace) -> dict:
         if namespace.command == "status":
             try:
                 manager.ensure_fresh()
+            except SpecError as exc:
+                raise CLIError("invalid_config", str(exc), exit_code=1) from exc
+            return status_payload(manager)
+        if namespace.command == "rebuild":
+            try:
+                manager.refresh_now(force=True)
             except SpecError as exc:
                 raise CLIError("invalid_config", str(exc), exit_code=1) from exc
             return status_payload(manager)

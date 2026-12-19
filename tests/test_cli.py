@@ -134,6 +134,62 @@ def test_status_returns_the_server_status_payload(fixture_library, manager, tmp_
     assert payload["version"] == __version__
 
 
+def test_rebuild_forces_full_index_rebuild_even_when_fresh(fixture_library, tmp_path, capsys):
+    index = tmp_path / "cli.sqlite3"
+    first_code, first = _run(
+        capsys,
+        "status",
+        "--library",
+        str(fixture_library),
+        "--index",
+        str(index),
+    )
+    assert first_code == 0
+    assert first["rebuilds"] == 1
+
+    status_code, adopted = _run(
+        capsys,
+        "status",
+        "--library",
+        str(fixture_library),
+        "--index",
+        str(index),
+    )
+    assert status_code == 0
+    assert adopted["rebuilds"] == 0
+
+    rebuild_code, rebuilt = _run(
+        capsys,
+        "rebuild",
+        "--library",
+        str(fixture_library),
+        "--index",
+        str(index),
+    )
+    assert rebuild_code == 0
+    assert rebuilt["rebuilds"] == 1
+    assert rebuilt["entries"] == first["entries"]
+    assert rebuilt["stale"] is False
+    assert rebuilt["last_error"] is None
+
+
+def test_rebuild_fails_with_invalid_config_when_config_missing(tmp_path, capsys):
+    library = tmp_path / "EmptyLib"
+    library.mkdir()
+    index = tmp_path / "cli.sqlite3"
+
+    code, payload = _run(
+        capsys,
+        "rebuild",
+        "--library",
+        str(library),
+        "--index",
+        str(index),
+    )
+    assert code == 1
+    assert payload["error"]["code"] == "invalid_config"
+
+
 def test_library_and_index_work_before_and_after_the_subcommand(fixture_library, tmp_path, capsys):
     index = tmp_path / "cli.sqlite3"
     before_code, before = _run(

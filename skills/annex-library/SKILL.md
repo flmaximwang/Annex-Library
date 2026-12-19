@@ -79,6 +79,7 @@ preset under `presets/`. Schema-1 checkouts must be migrated with
 | `edit` | Patch `metadata.json` of one existing record by path or short `entry_id`. |
 | `extract-metadata` | Extract PDF metadata locally and optionally look up Crossref / OpenLibrary. |
 | `status` | Report the resolved Library, index and freshness. |
+| `rebuild` | Force a full rescan and atomic rebuild of the SQLite index, then print status. |
 
 `--metadata`, `--field-updates`, and `--fields` take inline JSON,
 `@path/to/file.json`, or `-` for stdin. `--tags`, `--staged-files`, `--paths`,

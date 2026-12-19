@@ -7,10 +7,12 @@ against actual Git/annex behaviour instead of mocks.
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 GIT_ANEX_ATTRS = """\
@@ -18,6 +20,17 @@ GIT_ANEX_ATTRS = """\
 *.pdf annex.largefiles=anything
 *.png annex.largefiles=anything
 """
+
+
+def is_windows_symlink_privilege_error(exc: BaseException) -> bool:
+    """True only when Windows denied a symlink for lack of privilege."""
+    if sys.platform != "win32" or not isinstance(exc, OSError):
+        return False
+    return getattr(exc, "winerror", None) == 1314 or exc.errno in (
+        errno.EPERM,
+        errno.EACCES,
+    )
+
 
 WILEY_META = {
     "doi": "10.1002/smll.202311661",

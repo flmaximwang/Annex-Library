@@ -46,7 +46,7 @@ _CONFIG_EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.json"
 
 def git(root: Path, *args: str) -> str:
     return subprocess.check_output(
-        ["git", "-C", str(root), *args], text=True
+        ["git", "-C", str(root), *args], text=True, encoding="utf-8"
     ).strip()
 
 

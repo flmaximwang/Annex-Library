@@ -308,6 +308,8 @@ def _try_create_windows_shortcuts(items: list[tuple[Path, Path]]) -> bool:
                 ],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 env=env,
             )
             return proc.returncode == 0
@@ -603,6 +605,8 @@ def export_search_results(
                     ["git", "-C", str(lib_root), "annex", "get", "--", *missing_paths],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                 )
             except OSError as exc:
                 raise ExportError(

@@ -40,6 +40,7 @@ def _cli(*argv: str, timeout: float = 180.0) -> tuple[int, dict]:
         [*CLI, *argv],
         capture_output=True,
         text=True,
+        encoding="utf-8",
         timeout=timeout,
     )
     return completed.returncode, json.loads(completed.stdout)
@@ -91,6 +92,7 @@ def test_concurrent_cli_processes_share_one_rebuild(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
         )
         for _ in range(6)
     ]

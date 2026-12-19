@@ -26,6 +26,7 @@ from typing import Any, Sequence
 from . import __version__
 from .catalog import COLLECTIONS
 from .config import ENV_LIBRARY_ROOT, Config
+from .export import ExportError, export_search_results
 from .index import Index
 from .refresh import IndexManager
 from .server import status_payload
@@ -115,6 +116,44 @@ def build_parser(prog: str = "annex-lib") -> argparse.ArgumentParser:
             "Columns for --fmt table, comma-separated or repeated "
             f"(default: {','.join(DEFAULT_TABLE_KEYS)})."
         ),
+    )
+    search_parser.add_argument(
+        "--export",
+        dest="export_dir",
+        metavar="DIR",
+        default=None,
+        help=(
+            "Export matched bundles as directory symlinks (Unix) or .lnk shortcuts "
+            "(Windows) plus manifest.json."
+        ),
+    )
+    search_parser.add_argument(
+        "--sync",
+        "--overwrite",
+        dest="export_sync",
+        action="store_true",
+        default=False,
+        help=(
+            "Refresh an existing export directory by removing only previously managed "
+            "links from manifest.json."
+        ),
+    )
+    search_parser.add_argument(
+        "--fetch",
+        dest="export_fetch",
+        action="store_true",
+        default=False,
+        help=(
+            "Run git annex get for missing annex-tracked attachments before writing "
+            "manifest.json."
+        ),
+    )
+    search_parser.add_argument(
+        "--link-mode",
+        dest="export_link_mode",
+        choices=("auto", "symlink", "shortcut"),
+        default="auto",
+        help="Link format (auto picks symlink on Unix and shortcut on Windows).",
     )
     tags_parser = subparsers.choices["tags"]
     tags_parser.add_argument(
@@ -241,7 +280,18 @@ def run(namespace: argparse.Namespace) -> dict:
         spec = TOOL_BY_COMMAND[namespace.command]
         kwargs = {param.name: getattr(namespace, param.name) for param in spec.params}
         _validate_object_params(spec, kwargs)
-        return spec.handler(manager, **kwargs)
+        payload = spec.handler(manager, **kwargs)
+        if namespace.command == "search" and namespace.export_dir:
+            export_summary = export_search_results(
+                manager.index.library_root,
+                payload,
+                Path(namespace.export_dir),
+                sync=namespace.export_sync,
+                fetch=namespace.export_fetch,
+                link_mode=namespace.export_link_mode,
+            )
+            payload["export"] = export_summary
+        return payload
     finally:
         manager.stop()
 
@@ -381,6 +431,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         table_keys: list[str] | None = None
         if namespace.command == "search":
+            if not namespace.export_dir:
+                if namespace.export_sync:
+                    raise CLIError(
+                        "usage", "--sync/--overwrite requires --export", exit_code=2
+                    )
+                if namespace.export_fetch:
+                    raise CLIError("usage", "--fetch requires --export", exit_code=2)
+                if namespace.export_link_mode != "auto":
+                    raise CLIError(
+                        "usage", "--link-mode requires --export", exit_code=2
+                    )
             if namespace.keys and namespace.fmt != "table":
                 raise CLIError("usage", "--keys requires --fmt table", exit_code=2)
             if namespace.fmt == "table":
@@ -397,6 +458,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write_json(_error_payload(exc.code, str(exc), exc.detail))
         return exc.exit_code
     except ToolError as exc:
+        _write_json(_error_payload(exc.code, str(exc), exc.detail))
+        return 1
+    except ExportError as exc:
         _write_json(_error_payload(exc.code, str(exc), exc.detail))
         return 1
     except Exception as exc:  # noqa: BLE001 - the CLI must still emit one JSON document

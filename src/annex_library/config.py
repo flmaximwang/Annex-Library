@@ -45,6 +45,8 @@ def default_index_path() -> Path:
         base = Path(cache_home).expanduser() / "annex-library"
     elif sys.platform == "darwin":
         base = Path.home() / "Library" / "Caches" / "annex-library"
+    elif sys.platform == "win32" and os.environ.get("LOCALAPPDATA"):
+        base = Path(os.environ["LOCALAPPDATA"]) / "annex-library"
     else:
         base = Path.home() / ".cache" / "annex-library"
     return base / INDEX_FILENAME

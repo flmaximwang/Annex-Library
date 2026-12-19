@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -43,7 +44,7 @@ _PS_PAYLOAD_ENV = "ANNEX_LIBRARY_EXPORT_LNK_PAYLOAD"
 _PS_SCRIPT = """
 $ErrorActionPreference = 'Stop'
 try {
-  $items = @(Get-Content -LiteralPath $env:ANNEX_LIBRARY_EXPORT_LNK_PAYLOAD -Raw -Encoding UTF8 | ConvertFrom-Json)
+  $items = @([System.IO.File]::ReadAllText($env:ANNEX_LIBRARY_EXPORT_LNK_PAYLOAD, [System.Text.Encoding]::UTF8) | ConvertFrom-Json)
   $shell = New-Object -ComObject WScript.Shell
   foreach ($item in $items) {
     $shortcut = $shell.CreateShortcut([string]$item.link)
@@ -295,18 +296,33 @@ def _try_create_windows_shortcuts(items: list[tuple[Path, Path]]) -> bool:
             )
         env = dict(os.environ)
         env[_PS_PAYLOAD_ENV] = payload_path
-        proc = subprocess.run(
-            [
-                "powershell",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                _PS_SCRIPT,
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-        )
+
+        def run_script(executable: str) -> bool:
+            proc = subprocess.run(
+                [
+                    executable,
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    _PS_SCRIPT,
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            return proc.returncode == 0
+
+        try:
+            return run_script("powershell")
+        except FileNotFoundError:
+            if shutil.which("pwsh") is None:
+                return False
+        except OSError:
+            return False
+        try:
+            return run_script("pwsh")
+        except OSError:
+            return False
     except OSError:
         return False
     finally:
@@ -315,7 +331,6 @@ def _try_create_windows_shortcuts(items: list[tuple[Path, Path]]) -> bool:
                 _NATIVE_PATH(payload_path).unlink()
             except OSError:
                 pass
-    return proc.returncode == 0
 
 
 # --------------------------------------------------------------------------- #
@@ -323,6 +338,11 @@ def _try_create_windows_shortcuts(items: list[tuple[Path, Path]]) -> bool:
 # --------------------------------------------------------------------------- #
 
 _UNSAFE_FILENAME_CHARS = frozenset('/\\:*?"<>|')
+_WINDOWS_RESERVED_NAMES = frozenset(
+    ("CON", "PRN", "AUX", "NUL")
+    + tuple(f"COM{index}" for index in range(1, 10))
+    + tuple(f"LPT{index}" for index in range(1, 10))
+)
 
 
 def _sanitize_component(value: object) -> str:
@@ -333,7 +353,12 @@ def _sanitize_component(value: object) -> str:
         else ch
         for ch in text
     ).rstrip(" .")
-    return cleaned or "entry"
+    if not cleaned:
+        return "entry"
+    base, separator, rest = cleaned.partition(".")
+    if base.rstrip(" ").upper() in _WINDOWS_RESERVED_NAMES:
+        return f"{base}_{separator}{rest}"
+    return cleaned
 
 
 def _managed_abs(dest: Path, rel: str) -> Path:

@@ -300,6 +300,24 @@ def _write_json(payload: dict) -> None:
     sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
 
 
+def _configure_stdio() -> None:
+    """Reconfigure stdout/stderr to UTF-8 on Windows consoles and pipes."""
+    if sys.platform != "win32":
+        return
+    for stream in (sys.stdout, sys.stderr):
+        encoding = getattr(stream, "encoding", None)
+        reconfigure = getattr(stream, "reconfigure", None)
+        if (
+            callable(reconfigure)
+            and isinstance(encoding, str)
+            and encoding.replace("-", "").lower() != "utf8"
+        ):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def _error_payload(code: str, message: str, detail: dict | None = None) -> dict:
     error = {"code": code, "message": message}
     if detail:
@@ -425,6 +443,7 @@ def render_tag_tree(payload: dict) -> str:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one command; return the process exit code."""
+    _configure_stdio()
     try:
         namespace = build_parser().parse_args(
             _expand_payload_args(sys.argv[1:] if argv is None else argv)

@@ -13,10 +13,11 @@ from .normalize import clean_tag, parse_iso_date, validate_tag_syntax
 from .refresh import IndexManager
 from .spec import SpecError, load_spec
 from .validation import check_catalog
-from .writes import WriteError, edit_record, save_record
+from .writes import WriteError, edit_record, save_record, tag_records
 
 TOOL_SEARCH = "annex-lib-search"
 TOOL_TAGS = "annex-lib-tags"
+TOOL_TAG = "annex-lib-tag"
 TOOL_SAVE = "annex-lib-save"
 TOOL_EDIT = "annex-lib-edit"
 TOOL_CHECK = "annex-lib-check"
@@ -208,6 +209,37 @@ def annex_lib_tags(
         },
         "took_ms": round(elapsed_ms, 2),
     }
+
+
+def annex_lib_tag(
+    manager: IndexManager,
+    *,
+    paths: list[str] | None = None,
+    add: list[str] | None = None,
+    remove: list[str] | None = None,
+    set_tags: list[str] | None = None,
+    clear: bool = False,
+    revision: str | None = None,
+    rename_from: str | None = None,
+    rename_to: str | None = None,
+    request_id: str | None = None,
+) -> dict:
+    """Add, remove, replace, clear, or globally rename hierarchical tags."""
+    try:
+        return tag_records(
+            manager,
+            paths=paths,
+            add=add,
+            remove=remove,
+            set_tags=set_tags,
+            clear=clear,
+            revision=revision,
+            rename_from=rename_from,
+            rename_to=rename_to,
+            request_id=request_id,
+        )
+    except WriteError as exc:
+        raise ToolError(str(exc), code=exc.code, detail=exc.detail) from exc
 
 
 def annex_lib_locate_attachments(

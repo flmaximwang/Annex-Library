@@ -23,6 +23,7 @@ from .tools import (
     annex_lib_locate_attachments,
     annex_lib_save,
     annex_lib_search,
+    annex_lib_tag,
     annex_lib_tags,
 )
 
@@ -186,6 +187,82 @@ TOOLS: tuple[ToolSpec, ...] = (
             ),
         ),
         handler=annex_lib_tags,
+    ),
+    ToolSpec(
+        name="annex-lib-tag",
+        title="Add, remove, replace, or rename hierarchical tags",
+        description=(
+            "Update hierarchical tags on one or more catalog entries, or rename a tag and "
+            "its whole subtree globally. Entry-targeted updates accept record paths, bundle "
+            "paths, summary.md or metadata.json paths, or short entry_ids; pass add, remove, "
+            "set_tags, or clear (mutually exclusive replacements). Pass both rename_from and "
+            "rename_to without paths or other mutations to rename the tag and every "
+            "descendant prefix across matching entries, preserving the remaining segments."
+        ),
+        schema_name="tag_tool",
+        params=(
+            Param(
+                "paths",
+                "array",
+                items="string",
+                nullable=True,
+                description="Record path, bundle path, or short entry_id; repeat for batch updates.",
+            ),
+            Param(
+                "add",
+                "array",
+                items="string",
+                nullable=True,
+                description="Tag to add; repeat for multiple tags.",
+            ),
+            Param(
+                "remove",
+                "array",
+                items="string",
+                nullable=True,
+                description=(
+                    "Tag to remove (exact case/NFKC-insensitive match); repeat for multiple tags."
+                ),
+            ),
+            Param(
+                "set_tags",
+                "array",
+                items="string",
+                nullable=True,
+                description="Replace entry tags with this list; repeat for multiple tags.",
+            ),
+            Param(
+                "clear",
+                "boolean",
+                default=False,
+                description="Remove all tags from the targeted entries.",
+            ),
+            Param(
+                "revision",
+                "string",
+                nullable=True,
+                description="Expected metadata.json Git blob SHA-1 (only allowed with a single path).",
+            ),
+            Param(
+                "rename_from",
+                "string",
+                nullable=True,
+                description="Global rename source tag prefix (renames exact tag and all descendants).",
+            ),
+            Param(
+                "rename_to",
+                "string",
+                nullable=True,
+                description="Global rename target tag prefix.",
+            ),
+            Param(
+                "request_id",
+                "string",
+                nullable=True,
+                description="Idempotency key for replay-safe retries.",
+            ),
+        ),
+        handler=annex_lib_tag,
     ),
     ToolSpec(
         name="annex-lib-attachments",

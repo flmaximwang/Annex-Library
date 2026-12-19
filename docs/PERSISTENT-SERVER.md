@@ -120,11 +120,11 @@ for MCP POST responses.
   such as `0.0.0.0` or a Tailscale IP without a token is refused with exit code
   2. Passing `--allow-remote-no-auth` explicitly opts out of that check and
   prints a warning; it is not recommended.
-- **Remote writes stay local.** `annex-lib-save` and `annex-lib-edit` operate on
-  local Git/git-annex state and `staged_files` local paths. Any remote exposure
-  must use Bearer authentication over a trusted network (Tailscale, an SSH
-  tunnel, or an HTTPS reverse proxy) and must never be exposed raw to the public
-  internet.
+- **Remote writes stay local.** `annex-lib-save`, `annex-lib-edit`, and
+  `annex-lib-tag` operate on local Git/git-annex state (and `staged_files`
+  local paths for `annex-lib-save`). Any remote exposure must use Bearer
+  authentication over a trusted network (Tailscale, an SSH tunnel, or an HTTPS
+  reverse proxy) and must never be exposed raw to the public internet.
 
 ### SSH port forwarding (no remote binding)
 

@@ -38,3 +38,10 @@ Notes:
   - By default (`local_only=False`), if a DOI or ISBN is found in the PDF or bundle path, it automatically queries Crossref / OpenLibrary to complete missing bibliography fields and records raw upstream JSON in `metadata.json["sources"]`.
   - With `--local` (`local_only=True`), no network requests are made.
   - Only `stage` (`"library"`), `captured` (today's UTC date), and `tags` (`[]`) receive automatic defaults; any still-missing bibliography fields (`title`, `authors`, `url`, `version_type`, `published`, etc.) are reported honestly as missing instead of fabricating placeholder values.
+
+## 4. Hierarchical tags
+
+- **Syntax:** `tags` accepts arbitrary-depth `/`-separated hierarchical tags such as `Projects/4N课题` or `Topics/Bio/Protein`.
+- **Write-time cleaning:** `save`, `edit`, and `tag` clean whitespace around and inside segments and deduplicate tags by NFKC-normalised, case-insensitive comparison, preserving the first-seen display casing.
+- **`check` rules:** Structural syntax errors — empty or whitespace-only segments, leading/trailing `/`, `\`, or control characters — are reported as `error` (`metadata.tags.invalid`). Non-canonical whitespace (`metadata.tags.noncanonical`) and duplicate tags (`metadata.tags.duplicate`) are reported as `warning`s.
+- **Search matching:** `search --tags` (or the `tags` parameter) matches the tag and its descendants by default, so `Projects` matches `Projects`, `Projects/4N课题`, and deeper descendants. Pass `exact_tags=true` (CLI: `--exact-tags`) to match only the exact tag. Repeated tags are combined with AND.

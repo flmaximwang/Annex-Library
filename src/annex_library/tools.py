@@ -7,15 +7,16 @@ import time
 from pathlib import Path, PurePosixPath
 
 from .catalog import COLLECTIONS, annex_present_paths, probe_local_present
-from .index import Index, Query, lookup_by_path, refresh_local_state, search
+from .index import Index, Query, list_tags, lookup_by_path, refresh_local_state, search
 from .metadata_extract import extract_metadata
-from .normalize import parse_iso_date
+from .normalize import clean_tag, parse_iso_date, validate_tag_syntax
 from .refresh import IndexManager
 from .spec import SpecError, load_spec
 from .validation import check_catalog
 from .writes import WriteError, edit_record, save_record
 
 TOOL_SEARCH = "annex-lib-search"
+TOOL_TAGS = "annex-lib-tags"
 TOOL_SAVE = "annex-lib-save"
 TOOL_EDIT = "annex-lib-edit"
 TOOL_CHECK = "annex-lib-check"
@@ -53,6 +54,7 @@ def annex_lib_search(
     title: str | None = None,
     author: str | None = None,
     tags: list[str] | None = None,
+    exact_tags: bool = False,
     captured_from: str | None = None,
     captured_to: str | None = None,
     collection: str | None = None,
@@ -71,6 +73,11 @@ def annex_lib_search(
             "(doi, isbn, title, author, tags, captured_from/captured_to, collection or text)",
             code="invalid_argument",
         )
+    if tags is not None:
+        for tag in tags:
+            reason = validate_tag_syntax(tag)
+            if reason is not None:
+                raise ToolError(f"invalid tag {tag!r}: {reason}", code="invalid_argument")
     if isbn is not None:
         digits = isbn.replace("-", "").replace(" ", "").upper()
         if len(digits) == 10:
@@ -99,7 +106,8 @@ def annex_lib_search(
         isbn=isbn,
         title=title,
         author=author,
-        tags=[tag for tag in (tags or []) if tag and tag.strip()],
+        tags=list(tags or []),
+        exact_tags=exact_tags,
         captured_from=date_from,
         captured_to=date_to,
         collection=collection,
@@ -162,6 +170,44 @@ def annex_lib_search(
     if include_local_status and include_attachments:
         payload["index"]["local_status_method"] = "git-annex batch for the returned page"
     return payload
+
+
+def annex_lib_tags(
+    manager: IndexManager,
+    *,
+    prefix: str | None = None,
+    collection: str | None = None,
+) -> dict:
+    """List hierarchical tags and their direct/subtree entry counts."""
+    cleaned_prefix: str | None = None
+    if prefix is not None:
+        if not isinstance(prefix, str):
+            raise ToolError(f"invalid tag {prefix!r}: tag must be a string", code="invalid_argument")
+        stripped = prefix.strip()
+        reason = validate_tag_syntax(stripped)
+        if reason is not None:
+            raise ToolError(f"invalid tag {stripped!r}: {reason}", code="invalid_argument")
+        cleaned_prefix = clean_tag(stripped)
+
+    index = manager.index
+    manager.ensure_fresh()
+    started = time.perf_counter()
+    with index.reading():
+        result = list_tags(index, prefix=cleaned_prefix, collection=collection)
+        revision = index.meta("library_revision")
+        built_at = index.meta("built_at")
+    with manager._lock:
+        generation = manager.state.generation
+    elapsed_ms = (time.perf_counter() - started) * 1000
+    return {
+        **result,
+        "index": {
+            "generation": generation,
+            "library_revision": revision,
+            "built_at": built_at,
+        },
+        "took_ms": round(elapsed_ms, 2),
+    }
 
 
 def annex_lib_locate_attachments(

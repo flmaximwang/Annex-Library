@@ -116,6 +116,13 @@ def build_parser(prog: str = "annex-lib") -> argparse.ArgumentParser:
             f"(default: {','.join(DEFAULT_TABLE_KEYS)})."
         ),
     )
+    tags_parser = subparsers.choices["tags"]
+    tags_parser.add_argument(
+        "--fmt",
+        choices=("json", "tree"),
+        default="json",
+        help="Output format: agent-friendly JSON (default) or an indented tag tree.",
+    )
     for command in ("save", "edit"):
         subparsers.choices[command].epilog = _PAYLOAD_HELP
     return parser
@@ -349,6 +356,23 @@ def _write_table(payload: dict, keys: Sequence[str]) -> None:
     sys.stdout.write(render_table(keys, _table_rows(payload)) + "\n")
 
 
+def render_tag_tree(payload: dict) -> str:
+    """Render the hierarchical tag tree with two-space indentation per level."""
+    lines: list[str] = []
+
+    def visit(nodes: Sequence[dict], depth: int) -> None:
+        for node in nodes:
+            lines.append(
+                "  " * depth
+                + f"{node.get('name', '')} "
+                + f"(total: {node.get('total_count', 0)}, direct: {node.get('direct_count', 0)})"
+            )
+            visit(node.get("children") or [], depth + 1)
+
+    visit(payload.get("tree") or [], 0)
+    return "\n".join(lines)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run one command; return the process exit code."""
     try:
@@ -362,7 +386,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             if namespace.fmt == "table":
                 table_keys = _table_keys(namespace.keys)
         payload = run(namespace)
-        if table_keys is not None:
+        if namespace.command == "tags" and namespace.fmt == "tree":
+            sys.stdout.write(render_tag_tree(payload) + "\n")
+        elif table_keys is not None:
             _write_table(payload, table_keys)
         else:
             _write_json(payload)

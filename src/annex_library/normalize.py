@@ -15,6 +15,7 @@ from __future__ import annotations
 import datetime as _dt
 import re
 import unicodedata
+from collections.abc import Sequence
 
 _WS_RE = re.compile(r"\s+")
 _CJK_RE = re.compile(
@@ -52,11 +53,62 @@ def normalize_text(text: str, *, keep_cjk: bool = True) -> str:
     return value
 
 
+def validate_tag_syntax(tag: object) -> str | None:
+    """Return an error message when ``tag`` is not a valid hierarchical tag.
+
+    Valid tags are nonempty strings whose ``/``-separated segments are all
+    nonempty, with no backslashes or ASCII control characters. Surrounding or
+    internal whitespace is allowed (it is normalised by :func:`clean_tag`).
+    """
+    if not isinstance(tag, str):
+        return "tag must be a string"
+    if not tag.strip():
+        return "tag must not be empty"
+    if "\\" in tag:
+        return "tag must not contain a backslash"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in tag):
+        return "tag must not contain control characters"
+    if tag.startswith("/") or tag.endswith("/"):
+        return "tag must not start or end with '/'"
+    if any(not segment.strip() for segment in tag.split("/")):
+        return "tag must not contain empty segments"
+    return None
+
+
+def clean_tag(tag: str) -> str:
+    """Validate a tag and return its display form with canonical spacing."""
+    reason = validate_tag_syntax(tag)
+    if reason is not None:
+        raise ValueError(f"invalid tag {tag!r}: {reason}")
+    segments = [_WS_RE.sub(" ", segment).strip() for segment in tag.split("/")]
+    return "/".join(segments)
+
+
 def normalize_tag(tag: str) -> str:
-    """Tags compare exactly, ignoring case and width only."""
+    """Normalise a hierarchical tag for comparison.
+
+    Every ``/``-separated segment is NFKC-normalised, case-folded and stripped
+    of extra whitespace; segments are re-joined with ``/``.
+    """
     if tag is None:
         return ""
-    return _WS_RE.sub(" ", unicodedata.normalize("NFKC", str(tag)).casefold()).strip()
+    value = unicodedata.normalize("NFKC", str(tag)).casefold()
+    segments = [_WS_RE.sub(" ", segment).strip() for segment in value.split("/")]
+    return "/".join(segments)
+
+
+def clean_tags(values: Sequence[str]) -> list[str]:
+    """Clean and deduplicate tags by normalised form, keeping first-seen casing."""
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        cleaned = clean_tag(value)
+        key = normalize_tag(cleaned)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(cleaned)
+    return result
 
 
 def normalize_doi(value: str | None) -> str:

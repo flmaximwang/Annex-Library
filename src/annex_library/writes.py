@@ -28,7 +28,7 @@ from .catalog import (
 )
 from .index import lookup_by_path
 from .metadata_extract import extract_metadata
-from .normalize import normalize_doi, parse_iso_date
+from .normalize import clean_tags, normalize_doi, parse_iso_date, validate_tag_syntax
 from .refresh import IndexManager
 from .spec import CatalogSpec, SpecError, load_spec
 from .validation import (
@@ -387,6 +387,11 @@ def save_record(
         fields.setdefault("stage", "library")
         fields.setdefault("captured", datetime.now(timezone.utc).strftime("%Y-%m-%d"))
         fields.setdefault("tags", [])
+        if isinstance(fields["tags"], list) and all(
+            isinstance(item, str) and validate_tag_syntax(item) is None
+            for item in fields["tags"]
+        ):
+            fields["tags"] = clean_tags(fields["tags"])
 
         if collection == "DOI":
             doi = fields.get("doi")
@@ -557,7 +562,11 @@ def _prepare_save(
     record = f"{bundle}/{RECORD_FILE}"
     asset_prefix = bundle if collection in {"DOI", "ISBN"} else f"{bundle}/assets"
 
-    problems = validate_metadata(bundle, collection, fields, spec=spec, metadata_path=meta_path)
+    problems = [
+        problem
+        for problem in validate_metadata(bundle, collection, fields, spec=spec, metadata_path=meta_path)
+        if problem.get("severity") == "error"
+    ]
     if problems:
         raise WriteError("validation_failed", "Record metadata failed validation", diagnostics=problems)
 
@@ -619,13 +628,17 @@ def _video_bundle(root: Path, collection: str, fields: dict, *, col_spec, title_
 
     values = col_spec.template_values(fields)
     if values is None:
-        problems = validate_metadata(
-            f"{collection}/{video_id}",
-            collection,
-            fields,
-            spec=CatalogSpec(schema=1, formats={}, collections={collection: col_spec}, source="file"),
-            metadata_path=f"{collection}/{video_id}/{METADATA_FILE}",
-        )
+        problems = [
+            problem
+            for problem in validate_metadata(
+                f"{collection}/{video_id}",
+                collection,
+                fields,
+                spec=CatalogSpec(schema=1, formats={}, collections={collection: col_spec}, source="file"),
+                metadata_path=f"{collection}/{video_id}/{METADATA_FILE}",
+            )
+            if problem.get("severity") == "error"
+        ]
         if problems:
             raise WriteError("validation_failed", "Record metadata failed validation", diagnostics=problems)
         raise WriteError("invalid_argument", f"Missing required template metadata for {collection}")
@@ -769,11 +782,21 @@ def _prepare_edit(
         raise WriteError("validation_failed", "metadata.json must be a JSON object", path=meta_path)
 
     updated = {**fields, **field_updates}
+    if (
+        "tags" in field_updates
+        and isinstance(updated.get("tags"), list)
+        and all(
+            isinstance(item, str) and validate_tag_syntax(item) is None
+            for item in updated["tags"]
+        )
+    ):
+        updated["tags"] = clean_tags(updated["tags"])
     existing = validate_metadata(bundle, collection, fields, spec=spec, metadata_path=meta_path)
     problems = [
         problem
         for problem in validate_metadata(bundle, collection, updated, spec=spec, metadata_path=meta_path)
-        if problem not in existing or problem["rule"].rsplit(".", 1)[-1] in field_updates
+        if problem.get("severity") == "error"
+        and (problem not in existing or problem["rule"].rsplit(".", 1)[-1] in field_updates)
     ]
     if problems:
         raise WriteError("validation_failed", "Record metadata failed validation", diagnostics=problems)

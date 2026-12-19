@@ -22,7 +22,6 @@ Schema notes
 
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import re
@@ -42,6 +41,7 @@ from .catalog import (
     catalog_snapshot,
     head_revision,
 )
+from ._locking import exclusive_file_lock
 from .normalize import clean_tag, normalize_doi, normalize_tag, normalize_text, validate_tag_syntax
 
 SCHEMA_VERSION = 3
@@ -171,21 +171,18 @@ def _thread_lock(path: Path) -> threading.RLock:
 def index_lock(path: Path) -> Iterator[None]:
     """Serialize index writers across processes *and* threads.
 
-    ``writes.py`` already takes ``fcntl.flock`` on the write lock file; index
-    writers take the same kind of lock on ``<index>.lock`` so simultaneous CLI
-    rebuilds cannot interleave. The per-path thread lock in front of the file
-    lock matters because two ``flock`` calls on separate descriptors of the same
-    file in one process would deadlock each other.
+    ``writes.py`` already takes an exclusive file lock on the write lock file;
+    index writers take the same kind of lock on ``<index>.lock`` so simultaneous
+    CLI rebuilds cannot interleave. The per-path thread lock in front of the
+    file lock matters because two OS file locks on separate descriptors of the
+    same file in one process would deadlock each other.
     """
     with _thread_lock(path):
         path.parent.mkdir(parents=True, exist_ok=True)
         lock_path = Path(str(path) + ".lock")
         with lock_path.open("a+b") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            try:
+            with exclusive_file_lock(handle):
                 yield
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 @dataclass

@@ -351,11 +351,22 @@ def probe_local_present(full_path: Path) -> bool:
     if info.st_size < 4096:
         try:
             with full_path.open("rb") as handle:
-                head = handle.read(32)
+                raw = handle.read(4096)
         except OSError:
             return False
-        if head.startswith(b"/annex/objects/"):
+        if raw.startswith(b"/annex/objects/"):
             return False
+        trimmed = raw.rstrip(b"\r\n")
+        if (
+            trimmed
+            and b"\n" not in trimmed
+            and b"\r" not in trimmed
+            and b"\x00" not in trimmed
+            and trimmed.startswith((b"../", b".git/annex/objects/"))
+            and b".git/annex/objects/" in trimmed
+        ):
+            target = trimmed.decode("utf-8", "surrogateescape")
+            return (full_path.parent / target).exists()
     return True
 
 

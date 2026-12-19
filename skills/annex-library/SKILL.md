@@ -51,7 +51,9 @@ inside the Library is a `config` error (exit 2).
 
 | Command | Purpose |
 | --- | --- |
-| `search` | Find works/versions by DOI, ISBN, title, author, tags, captured dates, collection or free text. |
+| `search` | Find works/versions by DOI, ISBN, title, author, hierarchical tags, captured dates, collection or free text. |
+| `tags` | List the hierarchical tag tree with direct/subtree counts; filter with `--prefix` / `--collection` (CLI-only `--fmt tree`). |
+| `tag` | Add, remove, replace (`--set-tags`), or clear tags on one or more entries by `--paths`, or globally rename a tag subtree with `--rename-from` + `--rename-to`. |
 | `attachments` | List one bundle's tracked attachments and local availability by path or short `entry_id`. |
 | `check` | Read-only structural validation of one path or the whole checkout against `config.json`. |
 | `save` | Archive one prepared bundle (`metadata.json` + `summary.md`) in any collection. |
@@ -60,9 +62,10 @@ inside the Library is a `config` error (exit 2).
 | `status` | Report the resolved Library, index and freshness. |
 
 `--metadata` and `--field-updates` take inline JSON, `@path/to/file.json`, or `-`
-for stdin. `--tags` and `--staged-files` are repeatable for lists. `search` also
-accepts `--fmt table` with `--keys title,collection,...` for a human-readable
-listing; automation should keep the default JSON.
+for stdin. `--tags`, `--staged-files`, `--paths`, `--add`, `--remove`, and
+`--set-tags` are repeatable for lists. `search` also accepts CLI-only `--fmt
+table` with `--keys title,collection,...` for a human-readable listing, and
+`tags` accepts CLI-only `--fmt tree`; automation should keep the default JSON.
 
 ## 3. What counts as a record
 
@@ -99,9 +102,38 @@ Rules that follow from this:
 * `limit` is 1–100 (default 20); `offset` is non-negative.
 * ISBN matching ignores hyphens and spaces; free `text` also matches stored
   identifiers such as ISBN.
+* `--tags` accepts hierarchical `/`-separated tags of arbitrary depth and
+  combines repeated tags with AND. By default each tag matches that tag and its
+  descendants (`Projects` matches `Projects` and `Projects/4N课题`); pass
+  `--exact-tags` (`exact_tags=true`) to match only the exact tag.
 * Each version carries `entry_id`, `record_path`, `revision` (Git blob SHA-1 of
   `metadata.json`), `bundle`, `collection`, `kind`, `attachments`, and `extra`
   (including `metadata_path` and any `sources`).
+
+### tags
+
+* `tags` lists the hierarchical tag tree with per-node `direct_count` and
+  subtree `total_count`, plus a flat `tags` list.
+* `--prefix <tag>` limits the result to the subtree rooted at that tag;
+  `--collection` filters by one collection name or a comma-separated list.
+* `--fmt tree` is CLI-only and renders an indented human-readable tree instead
+  of the default JSON payload.
+
+### search export (CLI-only)
+
+* `search --export <dir>` is **CLI-only** and is NOT an MCP tool parameter. It
+  exports strictly the current search page (`--limit` / `--offset`) and each
+  work's `matched_version` as `<out>/<Collection>/<safe_entry_id>[.lnk]`
+  directory symlinks (Unix) or Windows `.lnk` shortcuts pointing to the Library
+  bundle, plus an atomically written `manifest.json`.
+* Missing local git-annex blobs are still included in the linked bundle and
+  reported in `manifest.json`; the export directory must live outside the
+  Library checkout.
+* `--sync` / `--overwrite` refreshes an existing non-empty export by removing
+  only previously managed links recorded in `manifest.json`.
+* `--fetch` runs `git annex get` for missing annex-tracked attachments before
+  writing `manifest.json`; `--link-mode {auto,symlink,shortcut}` selects the
+  link representation (`auto` picks symlink on Unix and shortcut on Windows).
 
 ### attachments & check
 
@@ -115,9 +147,9 @@ Rules that follow from this:
 
 ### 5.1 `--request-id` is mandatory in practice
 
-Always pass `--request-id` (1–256 chars) on `save` and `edit`. Reuse the exact
-same `--request-id` and payload on retry (`replayed: true` on committed replay).
-Reusing a `request_id` with a different payload fails with `conflict`.
+Always pass `--request-id` (1–256 chars) on `save`, `edit`, and `tag`. Reuse the
+exact same `--request-id` and payload on retry (`replayed: true` on committed
+replay). Reusing a `request_id` with a different payload fails with `conflict`.
 
 ### 5.2 save & extract-metadata
 
@@ -154,6 +186,22 @@ Attachments (`--staged-files`, repeated):
 * Identifiers (`doi`, `DOI`, `id`, `pmid`, `arxiv_id`, `video_id`, `isbn`) are
   immutable (`invalid_argument`).
 
+### 5.4 tag
+
+* `--paths` accepts a short `entry_id`, bundle path, `summary.md`, or
+  `metadata.json` path; repeat it for batch updates.
+* Mutations: `--add`, `--remove` (exact case/NFKC-insensitive match),
+  `--set-tags`, or `--clear`. `--set-tags` and `--clear` are mutually exclusive
+  with each other and with `--add` / `--remove`.
+* Optional `--revision` is a 40-hex SHA-1 of `metadata.json` and is only
+  allowed with a single `--paths` entry.
+* Global subtree rename: pass `--rename-from` + `--rename-to` (mutually
+  exclusive with `--paths`, mutations, and `--revision`). It renames the exact
+  tag and cascades to every descendant across matching entries, preserving the
+  remaining segment casing.
+* `--request-id` is mandatory; all modified `metadata.json` files are committed
+  in one atomic Git commit.
+
 ## 6. Output & exit codes
 
 | Exit | `error.code` | Meaning |
@@ -165,4 +213,7 @@ Attachments (`--staged-files`, repeated):
 | 1 | `validation_failed` | Metadata violates `config.json` or built-in catalog rules. |
 | 1 | `collection_disabled` | `config.json` does not enable this collection. |
 | 1 | `invalid_config` | `config.json` is unreadable or malformed. |
+| 1 | `export_conflict` | Export destination is non-empty without `--sync`/`--overwrite`, its `manifest.json` is invalid/unsafe, or a managed link cannot be refreshed safely. |
+| 1 | `annex_fetch_failed` | `--fetch` could not run `git annex get` for missing annex-tracked attachments. |
+| 1 | `annex_status_failed` | Unable to query git-annex availability for attachments. |
 | 2 | `usage` / `config` | Bad CLI syntax or missing Library / invalid `--index`. |

@@ -58,6 +58,14 @@ falls back to online Crossref/OpenLibrary lookup unless ``local=true``.
 ``.md`` attachments are committed as Git files; everything else goes through
 git-annex.
 
+Tags are arbitrary-depth ``/``-separated hierarchical strings (for example
+``Projects/4N课题``). ``annex-lib-search`` matches a tag and its descendants by
+default; pass ``exact_tags=true`` for an exact tag match. ``annex-lib-tags``
+lists the tag tree with direct/subtree counts, and ``annex-lib-tag`` adds,
+removes, replaces, clears, or globally renames tags with a ``request_id``.
+Search export (``--export DIR``) is a CLI-only flag on ``annex-lib search``,
+not an MCP tool parameter.
+
 Search uses ``metadata.json`` + ``summary.md`` FTS. Results are grouped by
 ``work_id``, name the matched ``entry_id``, and carry the bundle locator,
 relative ``summary.md`` path, ``metadata.json`` revision, and tracked

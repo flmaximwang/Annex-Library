@@ -164,10 +164,11 @@ The main options are `--transport {stdio,http,streamable-http}` /
 
 The server binds loopback by default, and binding a non-loopback host without a
 token is refused (exit code 2) unless `--allow-remote-no-auth` is explicitly
-passed. Because `annex-lib-save` and `annex-lib-edit` operate on local Git /
-git-annex state and `staged_files` local paths, remote access must use Bearer
-authentication over a trusted network (Tailscale, an SSH tunnel, or an HTTPS
-reverse proxy) and never be exposed raw to the public internet. See
+passed. Because `annex-lib-save`, `annex-lib-edit`, and `annex-lib-tag`
+operate on local Git / git-annex state (and `staged_files` local paths), remote
+access must use Bearer authentication over a trusted network (Tailscale, an SSH
+tunnel, or an HTTPS reverse proxy) and never be exposed raw to the public
+internet. See
 [`docs/PERSISTENT-SERVER.md`](docs/PERSISTENT-SERVER.md) for complete macOS
 `launchd` and Linux `systemd` service setup.
 
@@ -180,6 +181,27 @@ annex-lib search --library /path/to/Library --title "conductive protein heme"
 annex-lib search --library /path/to/Library --title "conductive protein heme" \
   --fmt table --keys title,collection,published,record_path
 annex-lib check --library /path/to/Library --path DOI
+
+# Hierarchical tags: subtree matching by default, exact with --exact-tags
+annex-lib search --library /path/to/Library --tags Projects
+annex-lib search --library /path/to/Library --tags Projects --exact-tags
+
+# Browse the tag tree (optional --prefix / --collection filters)
+annex-lib tags --library /path/to/Library --fmt tree
+annex-lib tags --library /path/to/Library --prefix Projects --collection DOI
+
+# Update tags in one atomic commit, or rename a tag subtree globally
+annex-lib tag --library /path/to/Library \
+  --paths DOI/DOI-10.1002_smll.202311661 \
+  --add Projects/4N课题 --request-id add-4n-project
+annex-lib tag --library /path/to/Library \
+  --rename-from Projects/Old --rename-to Projects/New --request-id rename-projects
+
+# Export the current search page as links plus manifest.json (CLI-only)
+annex-lib search --library /path/to/Library --tags Projects/4N课题 \
+  --export /path/to/out
+annex-lib search --library /path/to/Library --tags Projects/4N课题 \
+  --export /path/to/out --sync --fetch --link-mode symlink
 ```
 
 `annex-lib` resolves the Library in this order: `--library PATH`, then
@@ -188,6 +210,10 @@ like a Library (otherwise `--library` or `$ANNEX_LIBRARY_ROOT` is required). Run
 `annex-lib <command> --help`
 for flags and defaults; the [skill](skills/annex-library/SKILL.md) covers the
 catalog rules, required metadata and exit codes.
+
+`search --export`, its `--sync` / `--overwrite`, `--fetch`, and `--link-mode`
+options, `search --fmt table` / `--keys`, and `tags --fmt tree` are CLI-only
+extensions; they are not MCP tool parameters.
 
 Every invocation prints one JSON document on stdout by default, including
 failures, and exits non-zero on error. `search` can instead render a
@@ -227,7 +253,9 @@ reference, defaults and a worked example are in
 
 | Tool | Function |
 | --- | --- |
-| `annex-lib-search` | Search by DOI, ISBN (hyphen-insensitive), title, author, tags, capture dates, collection, or free text. Results group linked versions by work and identify the version that matched by short `entry_id`. |
+| `annex-lib-search` | Search by DOI, ISBN (hyphen-insensitive), title, author, hierarchical tags (subtree matching by default; `exact_tags=true` / `--exact-tags` for exact tag matching), capture dates, collection, or free text. Results group linked versions by work and identify the version that matched by short `entry_id`. `--export` is a CLI-only flag on `annex-lib search`, not an MCP tool parameter. |
+| `annex-lib-tags` | List the hierarchical tag tree with direct and subtree entry counts. Filter to a subtree with `prefix` and/or by `collection`; the CLI adds `--fmt tree` for an indented text tree. |
+| `annex-lib-tag` | Add, remove, replace (`set_tags`), or clear tags on one or more entries by `paths` (`entry_id`, bundle, `summary.md`, or `metadata.json`), or globally rename a tag and its descendants with `rename_from` + `rename_to`. Requires an idempotent `request_id`, optionally checks `revision` on a single entry, and commits all modified `metadata.json` files atomically. |
 | `annex-lib-attachments` | List tracked attachments by `path` or short `entry_id`, including git-annex placeholders. Set `refresh_local` to `true` to check current local availability. |
 | `annex-lib-check` | Report archive structure and metadata issues for a Library-relative `path` or the full checkout. |
 | `annex-lib-save` | Archive a prepared entry (`metadata.json` + `summary.md`) in `DOI`, `ISBN`, `Misc`, `Bilibili`, `YouTube`, `Vimeo` or `SelfHosted`. `metadata.body` is optional (defaults to empty `summary.md`). Automatically extracts PDF metadata and enriches online via Crossref/OpenLibrary when fields are missing unless `--local` / `local=true` is passed. `staged_files` are absolute paths and `request_id` makes retries replay-safe. |

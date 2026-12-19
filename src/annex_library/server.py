@@ -36,27 +36,37 @@ SERVICE_NAME = "annex-library"
 _INSTRUCTIONS = """\
 Annex Library catalog service. It serves one configured Library checkout.
 
-Catalog rules (configured by ``config.json`` at the Library root):
+Catalog rules (configured by the schema 2 ``config.json`` at the Library root):
 * Every catalog record is a bundle directory containing both ``metadata.json``
   (structured metadata + optional ``sources``) and ``summary.md`` (pure Markdown,
   may be empty). Attachment-only folders are not synthesized into entries.
-* Short IDs (``entry_id``): ``DOI-<doi with / -> _>``, ``ISBN-<isbn>``,
-  ``<timestamp>`` (Misc/SelfHosted), or ``<video_id>`` (videos).
-* Collections:
-  - DOI: ``DOI/DOI-<encoded_doi>/{metadata.json, summary.md}`` (2 levels, flat)
-  - ISBN: ``ISBN/ISBN-<isbn>/{metadata.json, summary.md}``
-  - Misc / SelfHosted: ``<Collection>/<id>/{metadata.json, summary.md}``
-  - Bilibili / YouTube: ``<Platform>/<video_id>/<author>_<YYYY-MM-DD>_*/{metadata.json, summary.md}``
-  - Vimeo: ``Vimeo/<video_id>/{metadata.json, summary.md}``
+* Collections are arbitrary and config-driven: ``config.json`` declares each
+  enabled collection's ``bundle`` and ``entry_id`` templates, ``encode``
+  mappings, ``required`` fields, optional ``classification`` handler,
+  ``auto_id`` template, ``assets_dir``, ``kind`` and ``format`` overrides.
+  There is no built-in collection list and no default config.
+* The bundle path depth comes from each collection's ``bundle`` template
+  (for example one folder for a flat collection, two for a platform/video
+  layout), and ``entry_id`` is rendered from the ``entry_id`` template. When a
+  collection configures ``auto_id``, omitted auto-ID fields are generated from
+  that template instead of being supplied by the caller.
+* Collections whose ``classification`` is ``doi`` skip ``*-notes.md`` files;
+  other collections keep them.
 * Non-``summary.md`` Markdown files inside a bundle are attachments, not catalog records.
+* Every top-level ``metadata.json`` key except ``sources`` is indexed as a
+  searchable field, so custom metadata can be filtered with the ``fields``
+  object on ``annex-lib-search`` (exact case-insensitive NFKC key/value match,
+  combined with AND).
 
-Saving is available for every configured collection: ``body`` is optional
-(defaults to empty ``summary.md``), ``stage`` defaults to ``"library"``,
-``captured`` defaults to today (UTC), and ``tags`` defaults to ``[]``. When
-staging a PDF with incomplete metadata, local extraction runs automatically and
-falls back to online Crossref/OpenLibrary lookup unless ``local=true``.
-``.md`` attachments are committed as Git files; everything else goes through
-git-annex.
+Saving is available for every collection enabled by ``config.json``:
+``metadata.collection`` is required and must name an enabled collection;
+``body`` is optional (defaults to empty ``summary.md``), ``stage`` defaults to
+``"library"``, ``captured`` defaults to today (UTC), and ``tags`` defaults to
+``[]``. Bundle layouts, ``assets_dir``, ``auto_id`` fields and required fields
+all follow ``config.json``. When staging a PDF with incomplete metadata, local
+extraction runs automatically and falls back to online Crossref/OpenLibrary
+lookup unless ``local=true``. ``.md`` attachments are committed as Git files;
+everything else goes through git-annex.
 
 Tags are arbitrary-depth ``/``-separated hierarchical strings (for example
 ``Projects/4N课题``). ``annex-lib-search`` matches a tag and its descendants by
@@ -66,11 +76,12 @@ removes, replaces, clears, or globally renames tags with a ``request_id``.
 Search export (``--export DIR``) is a CLI-only flag on ``annex-lib search``,
 not an MCP tool parameter.
 
-Search uses ``metadata.json`` + ``summary.md`` FTS. Results are grouped by
-``work_id``, name the matched ``entry_id``, and carry the bundle locator,
-relative ``summary.md`` path, ``metadata.json`` revision, and tracked
-attachments. Pass ``include_local_status=true`` for batched git-annex content
-availability.
+Search runs over the rebuildable SQLite index of ``metadata.json`` +
+``summary.md``. Results are grouped by ``work_id``, name the matched
+``entry_id``, and carry the bundle locator, relative ``summary.md`` path,
+``metadata.json`` revision, and tracked attachments. Pass ``fields`` to filter
+by exact metadata key/value pairs and ``include_local_status=true`` for batched
+git-annex content availability.
 """
 
 

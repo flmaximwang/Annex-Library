@@ -98,10 +98,12 @@ TOOLS: tuple[ToolSpec, ...] = (
         description=(
             "Search catalog records by exact DOI, exact ISBN, title keywords, coauthor surname, "
             "inclusive captured date range, hierarchical tags combined with AND (subtree "
-            "matching by default; set exact_tags=true for exact matching), collection "
-            "or free text. ISBN matching is hyphen- and space-insensitive, and free text also "
-            "matches stored identifier values such as ISBN. Returns works grouped by work_id with "
-            "the directly matched entry_id, each version's archive locator (summary.md and "
+            "matching by default; set exact_tags=true for exact matching), collection (any "
+            "collection enabled by config.json), metadata field filters (fields: object of "
+            "key/value pairs, exact case-insensitive NFKC match, combined with AND) or free "
+            "text. ISBN matching is hyphen- and space-insensitive, and free text also matches "
+            "stored identifier values such as ISBN. Returns works grouped by work_id with the "
+            "directly matched entry_id, each version's archive locator (summary.md and "
             "metadata.json paths), metadata revision, and tracked attachments. Set "
             "include_local_status=true to add batched git-annex local content availability."
         ),
@@ -139,12 +141,26 @@ TOOLS: tuple[ToolSpec, ...] = (
                 description="Inclusive captured date upper bound (ISO date).",
                 nullable=True,
             ),
-            Param("collection", "string", description="Collection name.", nullable=True),
+            Param(
+                "collection",
+                "string",
+                description="Collection name as enabled by config.json.",
+                nullable=True,
+            ),
             Param(
                 "text",
                 "string",
                 description="Free text; also matches stored identifiers such as ISBN.",
                 nullable=True,
+            ),
+            Param(
+                "fields",
+                "object",
+                nullable=True,
+                description=(
+                    "Key-value metadata field filters (exact case-insensitive match, combined "
+                    "with AND)."
+                ),
             ),
             Param("limit", "integer", default=20, description="Maximum works to return (1-100)."),
             Param("offset", "integer", default=0, description="Number of works to skip."),
@@ -304,14 +320,15 @@ TOOLS: tuple[ToolSpec, ...] = (
         name="annex-lib-save",
         title="Archive a prepared entry in any catalog collection",
         description=(
-            "Archive one entry as metadata.json + summary.md in any configured catalog collection. "
-            "metadata.collection selects DOI, ISBN, Misc, Bilibili, YouTube, Vimeo or SelfHosted "
-            "(inferred from doi, isbn, staged PDF, or body when omitted; required for videos). "
-            "metadata.body is optional (defaults to empty summary.md); never pass id for Misc or "
-            "SelfHosted. When staged_files includes a PDF with incomplete bibliography fields, local "
-            "extraction runs automatically and falls back to online Crossref/OpenLibrary lookup "
-            "unless local=true (--local). staged_files are absolute paths: .md files are committed "
-            "as Git objects and everything else goes through git-annex."
+            "Archive one entry as metadata.json + summary.md in any collection enabled by "
+            "config.json. metadata.collection is required and must name an enabled collection; "
+            "bundle and entry_id templates, encode mappings, required fields, classification, "
+            "auto_id generation and assets_dir are all config-driven (schema 2). metadata.body "
+            "is optional (defaults to empty summary.md). When staged_files includes a PDF with "
+            "incomplete bibliography fields, local extraction runs automatically and falls back "
+            "to online Crossref/OpenLibrary lookup unless local=true (--local). staged_files are "
+            "absolute paths: .md files are committed as Git objects and everything else goes "
+            "through git-annex."
         ),
         schema_name="save_tool",
         params=(
@@ -361,13 +378,20 @@ TOOLS: tuple[ToolSpec, ...] = (
         title="Extract PDF metadata and optionally enrich online",
         description=(
             "Inspect a local PDF (absolute path or Library-relative path/bundle) and extract "
-            "catalog metadata. When bibliography fields are missing and local=false (--local is "
-            "not passed), automatically queries Crossref or OpenLibrary by DOI/ISBN."
+            "catalog metadata using the collection rules in config.json. An explicit collection "
+            "must be enabled by config.json; when omitted it is inferred from the Library path's "
+            "leading collection directory. When bibliography fields are missing and local=false "
+            "(--local is not passed), automatically queries Crossref or OpenLibrary by DOI/ISBN."
         ),
         schema_name="extract_metadata_tool",
         params=(
             Param("path", "string", required=True, description="Absolute PDF path or Library-relative bundle/PDF path."),
-            Param("collection", "string", description="Target collection hint (DOI, ISBN, SelfHosted).", nullable=True),
+            Param(
+                "collection",
+                "string",
+                description="Target collection name; must be enabled by config.json.",
+                nullable=True,
+            ),
             Param("doi", "string", description="Known DOI hint for Crossref lookup.", nullable=True),
             Param("isbn", "string", description="Known ISBN hint for OpenLibrary lookup.", nullable=True),
             Param(

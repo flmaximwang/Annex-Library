@@ -6,7 +6,7 @@ import subprocess
 import time
 from pathlib import Path, PurePosixPath
 
-from .catalog import COLLECTIONS, annex_present_paths, probe_local_present
+from .catalog import annex_present_paths, probe_local_present
 from .index import Index, Query, list_tags, lookup_by_path, refresh_local_state, search
 from .metadata_extract import extract_metadata
 from .normalize import clean_tag, parse_iso_date, validate_tag_syntax
@@ -47,6 +47,39 @@ def _iso_date(value: str | None, field: str) -> str | None:
 # --------------------------------------------------------------------------- #
 
 
+def _validate_search_fields(fields: object) -> dict[str, str]:
+    """Validate ``fields`` and convert scalar values to normalized query strings."""
+    if not isinstance(fields, dict):
+        raise ToolError(
+            "fields must be an object mapping keys to scalar values",
+            code="invalid_argument",
+        )
+    converted: dict[str, str] = {}
+    for key, value in fields.items():
+        if not isinstance(key, str) or not key.strip():
+            raise ToolError(
+                f"invalid fields key {key!r}: keys must be nonempty strings",
+                code="invalid_argument",
+            )
+        if isinstance(value, bool):
+            converted[key] = "true" if value else "false"
+        elif isinstance(value, (int, float)):
+            converted[key] = str(value)
+        elif isinstance(value, str):
+            if not value.strip():
+                raise ToolError(
+                    f"invalid value for fields[{key!r}]: must be a nonempty string",
+                    code="invalid_argument",
+                )
+            converted[key] = value
+        else:
+            raise ToolError(
+                f"invalid value for fields[{key!r}]: must be a string, number, or boolean",
+                code="invalid_argument",
+            )
+    return converted
+
+
 def annex_lib_search(
     manager: IndexManager,
     *,
@@ -60,6 +93,7 @@ def annex_lib_search(
     captured_to: str | None = None,
     collection: str | None = None,
     text: str | None = None,
+    fields: dict[str, object] | None = None,
     limit: int = 20,
     offset: int = 0,
     include_local_status: bool = False,
@@ -68,10 +102,25 @@ def annex_lib_search(
     """Search the catalog and return works with their versions and attachments."""
     if isbn is not None:
         isbn = isbn.strip() or None
-    if not any([doi, isbn, title, author, tags, captured_from, captured_to, collection, text]):
+    converted_fields = _validate_search_fields(fields) if fields is not None else {}
+    if not any(
+        [
+            doi,
+            isbn,
+            title,
+            author,
+            tags,
+            captured_from,
+            captured_to,
+            collection,
+            text,
+            converted_fields,
+        ]
+    ):
         raise ToolError(
             "at least one search criterion is required "
-            "(doi, isbn, title, author, tags, captured_from/captured_to, collection or text)",
+            "(doi, isbn, title, author, tags, captured_from/captured_to, collection, "
+            "fields or text)",
             code="invalid_argument",
         )
     if tags is not None:
@@ -100,7 +149,10 @@ def annex_lib_search(
         raise ToolError("captured_from is after captured_to", code="invalid_argument")
 
     index = manager.index
-    manager.ensure_fresh()
+    try:
+        manager.ensure_fresh()
+    except SpecError as exc:
+        raise ToolError(str(exc), code="invalid_config") from exc
 
     query = Query(
         doi=doi,
@@ -113,6 +165,7 @@ def annex_lib_search(
         captured_to=date_to,
         collection=collection,
         text=text,
+        fields=converted_fields,
         limit=limit,
         offset=offset,
         include_local=include_local_status,
@@ -191,7 +244,10 @@ def annex_lib_tags(
         cleaned_prefix = clean_tag(stripped)
 
     index = manager.index
-    manager.ensure_fresh()
+    try:
+        manager.ensure_fresh()
+    except SpecError as exc:
+        raise ToolError(str(exc), code="invalid_config") from exc
     started = time.perf_counter()
     with index.reading():
         result = list_tags(index, prefix=cleaned_prefix, collection=collection)
@@ -253,7 +309,10 @@ def annex_lib_locate_attachments(
     if not path and not entry_id:
         raise ToolError("path or entry_id is required", code="invalid_argument")
     key = (path or entry_id or "").rstrip("/")
-    manager.ensure_fresh()
+    try:
+        manager.ensure_fresh()
+    except SpecError as exc:
+        raise ToolError(str(exc), code="invalid_config") from exc
     with manager.index.reading():
         record = lookup_by_path(manager.index, key)
         if record is None:
@@ -352,16 +411,22 @@ def annex_lib_extract_metadata(
     """Extract metadata from a local PDF (or Library bundle) with optional online enrichment."""
     if not isinstance(path, str) or not path.strip() or "\x00" in path:
         raise ToolError("path must be a readable PDF or bundle path", code="invalid_argument")
-    if collection is not None and collection not in COLLECTIONS:
-        raise ToolError(
-            f"collection must be one of: {', '.join(COLLECTIONS)}", code="invalid_argument"
-        )
 
     root = manager.index.library_root
     try:
         spec = load_spec(root)
     except SpecError as exc:
         raise ToolError(str(exc), code="invalid_config") from exc
+
+    if collection is not None:
+        if not isinstance(collection, str) or not collection.strip():
+            raise ToolError("collection must be a nonempty string", code="invalid_argument")
+        if not spec.enabled(collection):
+            raise ToolError(
+                f"Collection {collection} is not enabled by config.json",
+                code="collection_disabled",
+                detail={"collection": collection},
+            )
 
     raw = Path(path)
     bundle_name: str | None = None
@@ -386,14 +451,14 @@ def annex_lib_extract_metadata(
             raise ToolError(f"No such archive path: {path}", code="not_found")
         if target.is_dir():
             bundle_name = target.name
-            if collection is None and rel.parts and rel.parts[0] in COLLECTIONS:
+            if collection is None and rel.parts and spec.enabled(rel.parts[0]):
                 collection = rel.parts[0]
             pdfs = sorted(p for p in target.iterdir() if p.suffix.casefold() == ".pdf")
             pdf_path = pdfs[0] if pdfs else None
         else:
             pdf_path = target
             bundle_name = target.parent.name
-            if collection is None and rel.parts and rel.parts[0] in COLLECTIONS:
+            if collection is None and rel.parts and spec.enabled(rel.parts[0]):
                 collection = rel.parts[0]
 
     seed: dict[str, object] = {}

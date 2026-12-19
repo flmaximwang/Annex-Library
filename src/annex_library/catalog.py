@@ -1,15 +1,17 @@
 """Catalog entry discovery for the Annex Library.
 
-Every bundle across all seven collections uses a fixed pair of files at the
-bundle root:
+Every bundle in every collection enabled by the Library's schema 2
+``config.json`` uses a fixed pair of files at the bundle root:
 
 * ``metadata.json`` — structured catalog metadata (the single source of truth)
 * ``summary.md`` — pure Markdown notes/summary (no YAML frontmatter)
 
-Bundle directory layouts and short ``entry_id`` templates come from
-:mod:`annex_library.spec` (``config.json`` or ``DEFAULT_CONFIG``). Only bundles
-with ``metadata.json`` are indexed (whitelist model; attachment-only bundles
-and stray files are never synthesized into fake catalog entries from filenames).
+Collection names, bundle directory layouts, classification handlers, kinds and
+short ``entry_id`` templates all come from :mod:`annex_library.spec`
+(``config.json``). There are no hardcoded collections and no built-in default
+config. Only bundles with ``metadata.json`` are indexed (whitelist model;
+attachment-only bundles and stray files are never synthesized into fake catalog
+entries from filenames).
 """
 
 from __future__ import annotations
@@ -22,12 +24,11 @@ import stat
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Sequence
+from typing import Sequence
 
+from .classifications import get_classification
 from .normalize import date_to_iso, normalize_doi, normalize_tag, normalize_text, parse_iso_date
-
-if TYPE_CHECKING:
-    from .spec import CatalogSpec
+from .spec import CatalogSpec, load_spec
 
 CONFIG_NAME = "config.json"
 METADATA_NAME = "metadata.json"
@@ -37,18 +38,28 @@ DOI_BUNDLE_PREFIX = "DOI-"
 ISBN_BUNDLE_PREFIX = "ISBN-"
 MISC_ID_RE = re.compile(r"^\d{8}T\d{6}\.\d{6}Z$")
 
-VIDEO_COLLECTIONS = ("Bilibili", "YouTube", "Vimeo")
-COLLECTIONS = ("DOI", "ISBN", "Misc", *VIDEO_COLLECTIONS, "SelfHosted")
+# Top-level metadata keys with dedicated handling; every other key is copied
+# verbatim into ``Entry.extra`` and indexed into ``entry_fields``.
+_EXTRA_HANDLED = frozenset(
+    {
+        "title",
+        "doi",
+        "work_id",
+        "version_type",
+        "journal",
+        "published",
+        "captured",
+        "tags",
+        "authors",
+        "sources",
+        "metadata_path",
+        "source",
+        "url",
+        "stage",
+    }
+)
 
-NOTE_SUFFIX = "-notes.md"
-
-COLLECTION_KINDS = {
-    "DOI": "paper",
-    "ISBN": "book",
-    "Misc": "misc-note",
-    "SelfHosted": "document",
-    **{platform: "video-summary" for platform in VIDEO_COLLECTIONS},
-}
+_KNOWN_IDENTIFIER_KEYS = ("doi", "isbn", "id", "video_id", "pmid", "pmcid", "arxiv_id")
 
 ATTACHMENT_ROLE_BY_SUFFIX = {
     ".pdf": "document",
@@ -113,7 +124,7 @@ class Entry:
 
     entry_id: str
     collection: str
-    kind: str
+    kind: str | None
     bundle: str
     record_path: str | None
     revision: str
@@ -131,6 +142,7 @@ class Entry:
     authors: list[str] = field(default_factory=list)
     identifiers: dict = field(default_factory=dict)
     extra: dict = field(default_factory=dict)
+    fields: dict[str, object] = field(default_factory=dict)
     attachments: list[Attachment] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -218,39 +230,29 @@ def tracked_blobs(root: Path) -> dict[str, str]:
 
 def bundle_depth_for(collection: str, spec: CatalogSpec | None = None) -> int | None:
     """Return the expected segment count under ``<Collection>/`` for one bundle."""
-    if spec is not None:
-        col = spec.collection(collection)
-        if col is not None:
-            return col.bundle_depth
-    if collection in VIDEO_COLLECTIONS:
-        return 2
-    if collection in COLLECTIONS:
-        return 1
+    if spec is not None and (col := spec.collection(collection)) is not None:
+        return col.bundle_depth
     return None
 
 
 def catalog_scope(path: str, spec: CatalogSpec | None = None) -> str | None:
+    if spec is None:
+        return None
     parts = path.split("/")
-    collection = parts[0]
-    if collection == "DOI" and path.endswith(NOTE_SUFFIX):
+    col_spec = spec.collection(parts[0])
+    if col_spec is None:
         return None
-    depth = bundle_depth_for(collection, spec)
-    if depth is None:
+    if get_classification(col_spec.classification).skip_path(path, col_spec):
         return None
-    if len(parts) >= 1 + depth:
-        return "/".join(parts[: 1 + depth])
+    if len(parts) >= 1 + col_spec.bundle_depth:
+        return "/".join(parts[: 1 + col_spec.bundle_depth])
     return None
 
 
 def catalog_snapshot(root: Path, spec: CatalogSpec | None = None) -> tuple[dict[str, str], dict[str, tuple]]:
     """Identify index and worktree changes without reading attachment contents."""
     if spec is None:
-        from .spec import SpecError, load_spec
-
-        try:
-            spec = load_spec(root)
-        except SpecError:
-            spec = None
+        spec = load_spec(root)
 
     files = tracked_blobs(root)
     untracked = run_git(root, "ls-files", "--others", "--exclude-standard", "-z")
@@ -448,12 +450,7 @@ class Scanner:
     def _effective_spec(self) -> CatalogSpec:
         if self._spec is not None:
             return self._spec
-        from .spec import DEFAULT_CONFIG, SpecError, load_spec, parse_spec
-
-        try:
-            self._spec = load_spec(self.root)
-        except SpecError:
-            self._spec = parse_spec(DEFAULT_CONFIG, source="default")
+        self._spec = load_spec(self.root)
         return self._spec
 
     def scan(self, tracked_map: dict[str, str] | None = None) -> ScanResult:
@@ -468,7 +465,7 @@ class Scanner:
         diagnostics: list[dict] = []
         seen_ids: set[str] = set()
 
-        for collection in COLLECTIONS:
+        for collection in spec.collections:
             col_entries, col_diags = self._scan_collection(collection, tracked, tracked_map, spec)
             for entry in col_entries:
                 if entry.entry_id in seen_ids:
@@ -494,6 +491,10 @@ class Scanner:
         tracked_map: dict[str, str],
         spec: CatalogSpec,
     ) -> tuple[list[Entry], list[dict]]:
+        col_spec = spec.collection(collection)
+        if col_spec is None:
+            return [], []
+        classification = get_classification(col_spec.classification)
         depth = bundle_depth_for(collection, spec) or 1
         bundles: dict[str, list[str]] = {}
         shallow_paths: list[str] = []
@@ -502,7 +503,7 @@ class Scanner:
             parts = path.split("/")
             if parts[0] != collection:
                 continue
-            if collection == "DOI" and path.endswith(NOTE_SUFFIX):
+            if classification.skip_path(path, col_spec):
                 continue
             if len(parts) < 2 + depth:
                 shallow_paths.append(path)
@@ -632,8 +633,11 @@ class Scanner:
             warnings.append("no parsable captured date; date-range filters skip this entry")
 
         published = as_str(loaded.get("published")) or None
+        id_keys = list(_KNOWN_IDENTIFIER_KEYS)
+        if col_spec is not None and col_spec.id_field and col_spec.id_field not in id_keys:
+            id_keys.append(col_spec.id_field)
         identifiers: dict[str, str] = {}
-        for key in ("doi", "isbn", "id", "video_id", "pmid", "pmcid", "arxiv_id"):
+        for key in id_keys:
             val = as_str(loaded.get(key))
             if val:
                 identifiers[key] = val
@@ -644,15 +648,18 @@ class Scanner:
             "url": as_str(loaded.get("url")),
             "stage": as_str(loaded.get("stage")),
         }
-        for opt_key in ("publisher", "edition", "language", "legacy_path", "type", "reading_level"):
-            val = as_str(loaded.get(opt_key))
-            if val:
-                extra[opt_key] = val
-        if collection in VIDEO_COLLECTIONS:
-            extra["platform"] = collection
-            extra["bundle_name"] = bundle.rsplit("/", 1)[-1]
         if isinstance(loaded.get("sources"), dict) and loaded["sources"]:
             extra["sources"] = sorted(str(k) for k in loaded["sources"])
+        for key, value in loaded.items():
+            if key in _EXTRA_HANDLED:
+                continue
+            if value is None or value == "":
+                continue
+            if isinstance(value, (list, dict, tuple)) and not value:
+                continue
+            extra[key] = value
+
+        fields = {key: value for key, value in loaded.items() if key != "sources"}
 
         exclude = {meta_path}
         if summary_path is not None:
@@ -662,7 +669,7 @@ class Scanner:
             Entry(
                 entry_id=short_id,
                 collection=collection,
-                kind=COLLECTION_KINDS.get(collection, "record"),
+                kind=col_spec.kind if col_spec is not None else None,
                 bundle=bundle,
                 record_path=summary_path,
                 revision=self._record_revision(meta_path, tracked_map),
@@ -680,6 +687,7 @@ class Scanner:
                 authors=as_list(loaded.get("authors")),
                 identifiers=identifiers,
                 extra=extra,
+                fields=fields,
                 attachments=self._attachments(files, exclude=exclude),
                 warnings=warnings,
             ),

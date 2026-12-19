@@ -24,17 +24,17 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from . import __version__
-from .catalog import COLLECTIONS
 from .config import ENV_LIBRARY_ROOT, Config
 from .export import ExportError, export_search_results
 from .index import Index
 from .refresh import IndexManager
 from .server import status_payload
+from .spec import SpecError
 from .tool_table import TOOL_BY_COMMAND, ToolSpec, build_cli_parser
 from .tools import ToolError
 
 # Object-valued tool parameters whose CLI value may also be a file or stdin.
-_PAYLOAD_FLAGS = {"--metadata", "--field-updates"}
+_PAYLOAD_FLAGS = {"--metadata", "--field-updates", "--fields"}
 _PAYLOAD_HELP = (
     "Object payloads accept inline JSON, @path to read a UTF-8 JSON file, "
     "or - to read stdin."
@@ -155,6 +155,16 @@ def build_parser(prog: str = "annex-lib") -> argparse.ArgumentParser:
         default="auto",
         help="Link format (auto picks symlink on Unix and shortcut on Windows).",
     )
+    search_parser.add_argument(
+        "--field",
+        dest="field_filters",
+        action="append",
+        metavar="KEY=VALUE",
+        default=None,
+        help=(
+            "Filter by metadata key=value (repeatable, AND; exact case-insensitive match)."
+        ),
+    )
     tags_parser = subparsers.choices["tags"]
     tags_parser.add_argument(
         "--fmt",
@@ -185,12 +195,9 @@ def _git_root(start: Path) -> Path | None:
 
 
 def looks_like_library(root: Path) -> bool:
-    """Return whether ``root`` is a Git checkout with the catalog's collections or config.json."""
+    """Return whether ``root`` is a Git checkout carrying a schema 2 ``config.json``."""
     try:
-        return root.is_dir() and (root / ".git").exists() and (
-            (root / "config.json").is_file()
-            or any((root / collection).is_dir() for collection in COLLECTIONS)
-        )
+        return root.is_dir() and (root / ".git").exists() and (root / "config.json").is_file()
     except OSError:
         return False
 
@@ -253,9 +260,36 @@ def _expand_payload_args(argv: Sequence[str]) -> list[str]:
 
 def _validate_object_params(spec: ToolSpec, kwargs: dict[str, Any]) -> None:
     for param in spec.params:
-        if param.type == "object" and not isinstance(kwargs.get(param.name), dict):
+        if (
+            param.type == "object"
+            and not (param.nullable and kwargs.get(param.name) is None)
+            and not isinstance(kwargs.get(param.name), dict)
+        ):
             flag = "--" + param.name.replace("_", "-")
             raise CLIError("usage", f"{flag} must be a JSON object", exit_code=2)
+
+
+def parse_field_filters(
+    raw_filters: Sequence[str] | None,
+    base_fields: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Merge repeatable ``--field KEY=VALUE`` pairs with a ``--fields`` object."""
+    if base_fields is None and not raw_filters:
+        return None
+    merged: dict[str, Any] = dict(base_fields) if base_fields is not None else {}
+    for item in raw_filters or ():
+        if "=" not in item:
+            raise CLIError(
+                "usage", f"--field expects KEY=VALUE, got {item!r}", exit_code=2
+            )
+        key, value = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise CLIError(
+                "usage", f"--field requires a nonempty key: {item!r}", exit_code=2
+            )
+        merged[key] = value
+    return merged
 
 
 def _build_manager(namespace: argparse.Namespace) -> IndexManager:
@@ -275,11 +309,19 @@ def run(namespace: argparse.Namespace) -> dict:
     manager = _build_manager(namespace)
     try:
         if namespace.command == "status":
-            manager.ensure_fresh()
+            try:
+                manager.ensure_fresh()
+            except SpecError as exc:
+                raise CLIError("invalid_config", str(exc), exit_code=1) from exc
             return status_payload(manager)
         spec = TOOL_BY_COMMAND[namespace.command]
         kwargs = {param.name: getattr(namespace, param.name) for param in spec.params}
         _validate_object_params(spec, kwargs)
+        if namespace.command == "search":
+            kwargs["fields"] = parse_field_filters(
+                getattr(namespace, "field_filters", None),
+                kwargs.get("fields"),
+            )
         payload = spec.handler(manager, **kwargs)
         if namespace.command == "search" and namespace.export_dir:
             export_summary = export_search_results(

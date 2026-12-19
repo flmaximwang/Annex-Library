@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 
 from .catalog import catalog_scope, catalog_snapshot, head_revision
 from .index import Index, IndexStats, snapshot_digest
+from .spec import load_spec
 
 
 @dataclass
@@ -67,8 +68,9 @@ class IndexManager:
         with self._lock:
             try:
                 root = self.index.library_root
+                spec = load_spec(root)
                 revision = head_revision(root)
-                files, signatures = catalog_snapshot(root)
+                files, signatures = catalog_snapshot(root, spec=spec)
                 digest = snapshot_digest(signatures, revision)
                 changed_paths = [
                     path for path in self._signatures.keys() | signatures.keys()
@@ -77,7 +79,7 @@ class IndexManager:
                 config_changed = "config.json" in changed_paths
                 scopes = {
                     scope for path in changed_paths
-                    if (scope := catalog_scope(path)) is not None
+                    if (scope := catalog_scope(path, spec=spec)) is not None
                 }
                 existing = self.state.stats
                 self.state.checked_at = time.monotonic()

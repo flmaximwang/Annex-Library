@@ -6,12 +6,15 @@ time, and a rebuild from the checkout must produce equivalent query results
 
 Schema notes
 ------------
-* ``entries`` keeps one row per catalog record (glance / Misc note / video
-  summary) or attachment-only bundle, with normalised columns for every search
-  predicate (``doi_norm``, ``title_norm``, ``authors_norm``, ``tags_norm``,
-  ``captured_date``).
+* ``entries`` keeps one row per catalog record (in any collection enabled by
+  ``config.json``) or attachment-only bundle, with normalised columns for every
+  search predicate (``doi_norm``, ``title_norm``, ``authors_norm``,
+  ``tags_norm``, ``captured_date``).
 * ``entry_tags`` holds one row per tag so exact-tag AND queries are a
   ``EXISTS`` per tag instead of a scan of the JSON column.
+* ``entry_fields`` holds one normalised row per top-level metadata scalar (or
+  list element) so ``fields`` filters are an indexed ``EXISTS`` per key/value
+  pair; matching is NFKC/case-insensitive but keeps punctuation intact.
 * ``attachments`` keeps the full tracked file list per bundle, which is why
   tracked attachments with an annex *placeholder* can still be reported.
 * Search uses deterministic SQL predicates (exact DOI, term AND, inclusive date
@@ -28,8 +31,9 @@ import re
 import sqlite3
 import time
 import threading
+import unicodedata
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator, Sequence
 
@@ -43,8 +47,9 @@ from .catalog import (
 )
 from ._locking import exclusive_file_lock
 from .normalize import clean_tag, normalize_doi, normalize_tag, normalize_text, validate_tag_syntax
+from .spec import load_spec
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -59,7 +64,7 @@ CREATE TABLE IF NOT EXISTS entries (
     id INTEGER PRIMARY KEY,
     entry_id TEXT NOT NULL UNIQUE,
     collection TEXT NOT NULL,
-    kind TEXT NOT NULL,
+    kind TEXT,
     bundle TEXT NOT NULL,
     record_path TEXT,
     revision TEXT NOT NULL,
@@ -93,6 +98,14 @@ CREATE TABLE IF NOT EXISTS entry_tags (
     PRIMARY KEY (entry_id, tag_norm)
 );
 CREATE INDEX IF NOT EXISTS entry_tags_tag ON entry_tags(tag_norm);
+
+CREATE TABLE IF NOT EXISTS entry_fields (
+    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    field_key TEXT NOT NULL,
+    value_norm TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS entry_fields_kv ON entry_fields(field_key, value_norm);
+CREATE INDEX IF NOT EXISTS entry_fields_entry ON entry_fields(entry_id);
 
 CREATE TABLE IF NOT EXISTS attachments (
     id INTEGER PRIMARY KEY,
@@ -351,7 +364,7 @@ class Index:
             conn.execute("PRAGMA foreign_keys=OFF")
             conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("BEGIN IMMEDIATE")
-            for table in ("entries", "entry_tags", "attachments", "diagnostics", "meta"):
+            for table in ("entries", "entry_tags", "entry_fields", "attachments", "diagnostics", "meta"):
                 conn.execute(f"DROP TABLE IF EXISTS {table}")
             for statement in _schema_statements():
                 conn.execute(statement)
@@ -404,21 +417,18 @@ class Index:
         *,
         digest: str | None = None,
     ) -> IndexStats:
-        """Publish only changed bundles, including Misc identifier peers."""
+        """Publish only changed bundles for the configured collections."""
         started = time.perf_counter()
+        spec = load_spec(self.library_root)
         if digest is None:
-            _, signatures = catalog_snapshot(self.library_root)
+            _, signatures = catalog_snapshot(self.library_root, spec=spec)
             digest = snapshot_digest(signatures, revision)
-        misc_changed = any(scope.startswith("Misc/") for scope in scopes)
         selected = {
             path: oid for path, oid in files.items()
-            if catalog_scope(path) in scopes or (misc_changed and path.startswith("Misc/"))
+            if catalog_scope(path, spec=spec) in scopes
         }
-        scan = Scanner(self.library_root).scan(selected)
+        scan = Scanner(self.library_root, spec=spec).scan(selected)
         with self.transaction() as conn:
-            if misc_changed:
-                conn.execute("DELETE FROM entries WHERE collection = 'Misc'")
-                conn.execute("DELETE FROM diagnostics WHERE path LIKE 'Misc/%'")
             for scope in sorted(scopes):
                 conn.execute("DELETE FROM entries WHERE bundle = ? OR record_path = ?", (scope, scope))
                 conn.execute("DELETE FROM diagnostics WHERE path = ?", (scope,))
@@ -450,6 +460,7 @@ class Index:
 def _populate(conn: sqlite3.Connection, scan: ScanResult) -> tuple[int, int, int]:
     entry_rows: list[tuple] = []
     tag_rows: list[tuple] = []
+    field_rows: list[tuple] = []
     attachment_rows: list[tuple] = []
 
     first_pk = conn.execute("SELECT coalesce(max(id), 0) + 1 FROM entries").fetchone()[0]
@@ -489,6 +500,28 @@ def _populate(conn: sqlite3.Connection, scan: ScanResult) -> tuple[int, int, int
         )
         for position, tag in enumerate(entry.tag_norms):
             tag_rows.append((index, tag, position))
+        seen_fields: set[tuple[str, str]] = set()
+        for field_name, value in entry.fields.items():
+            key_norm = normalize_field_key(field_name)
+            if not key_norm or value is None or isinstance(value, dict):
+                continue
+            if isinstance(value, (list, tuple)):
+                items: list[object] = [
+                    item
+                    for item in value
+                    if item is not None and not isinstance(item, (dict, list, tuple))
+                ]
+            else:
+                items = [value]
+            for item in items:
+                val_norm = normalize_field_value(item)
+                if not val_norm:
+                    continue
+                pair = (key_norm, val_norm)
+                if pair in seen_fields:
+                    continue
+                seen_fields.add(pair)
+                field_rows.append((index, key_norm, val_norm))
         for attachment in entry.attachments:
             attachment_rows.append(
                 (
@@ -510,6 +543,10 @@ def _populate(conn: sqlite3.Connection, scan: ScanResult) -> tuple[int, int, int
         entry_rows,
     )
     conn.executemany("INSERT OR IGNORE INTO entry_tags VALUES (?, ?, ?)", tag_rows)
+    conn.executemany(
+        "INSERT INTO entry_fields(entry_id, field_key, value_norm) VALUES (?, ?, ?)",
+        field_rows,
+    )
     conn.executemany("INSERT INTO attachments VALUES (NULL, ?, ?, ?, ?, ?, ?, ?)", attachment_rows)
     conn.executemany(
         "INSERT INTO diagnostics(path, severity, message) VALUES (?, ?, ?)",
@@ -544,6 +581,18 @@ def normalize_identifier(value: str) -> str:
     return re.sub(r"[\s-]+", "", str(value)).upper()
 
 
+def normalize_field_key(key: str) -> str:
+    """Normalise a metadata field name for exact key matching."""
+    return unicodedata.normalize("NFKC", key).strip().casefold()
+
+
+def normalize_field_value(value: object) -> str:
+    """Normalise a scalar metadata value without stripping punctuation."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    return unicodedata.normalize("NFKC", str(value)).strip().casefold()
+
+
 def _like_literal(value: str) -> str:
     """Escape LIKE wildcards so an identifier is compared literally."""
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
@@ -561,6 +610,7 @@ class Query:
     captured_to: str | None = None
     collection: str | None = None
     text: str | None = None
+    fields: dict[str, str] = field(default_factory=dict)
     limit: int = 20
     offset: int = 0
     include_local: bool = False
@@ -628,7 +678,7 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
         clauses.append("idx.collection IN (" + ",".join("?" * len(collections)) + ")")
         params.extend(collections)
     if not query.include_notes:
-        clauses.append("idx.kind NOT IN ('note')")
+        clauses.append("(idx.kind IS NULL OR idx.kind NOT IN ('note'))")
     if not query.include_derived:
         clauses.append("idx.record_path IS NOT NULL")
     if query.text:
@@ -654,12 +704,18 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
                 disjuncts += f" OR {_IDENTIFIERS_MATCH}"
                 params.append(f'%"{identifier}"%')
             clauses.append(disjuncts + ")")
+    for field_key, field_value in query.fields.items():
+        clauses.append(
+            "EXISTS (SELECT 1 FROM entry_fields f "
+            "WHERE f.entry_id = idx.id AND f.field_key = ? AND f.value_norm = ?)"
+        )
+        params.extend([normalize_field_key(field_key), normalize_field_value(field_value)])
 
     where = " AND ".join(clauses) if clauses else "1"
     base_sql = f"""
         SELECT * FROM entries idx
         WHERE {where}
-        ORDER BY (idx.collection = 'DOI') DESC, idx.captured_date DESC, idx.title COLLATE NOCASE, idx.entry_id
+        ORDER BY (idx.doi != '') DESC, idx.captured_date DESC, idx.title COLLATE NOCASE, idx.entry_id
     """
     rows = index.conn.execute(base_sql, params).fetchall()
 
@@ -685,7 +741,7 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
             f"""
             SELECT * FROM entries
             WHERE COALESCE(NULLIF(work_id, ''), entry_id) IN ({placeholders})
-            ORDER BY (collection = 'DOI') DESC, captured_date DESC, title COLLATE NOCASE, entry_id
+            ORDER BY (doi != '') DESC, captured_date DESC, title COLLATE NOCASE, entry_id
             """,
             work_keys,
         ).fetchall()
@@ -719,6 +775,7 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
             "captured_to": query.captured_to,
             "collection": query.collection,
             "text": query.text,
+            "fields": dict(query.fields),
         },
     }
     return results, summary

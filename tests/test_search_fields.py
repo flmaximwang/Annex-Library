@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 
+from annex_library import cli
 from annex_library.catalog import (
     Scanner,
     bundle_depth_for,
@@ -31,6 +32,7 @@ from annex_library.index import (
 from annex_library.normalize import normalize_text
 from annex_library.refresh import IndexManager
 from annex_library.spec import SpecError, load_spec
+from annex_library.tools import ToolError, annex_lib_search
 
 DOCKER_BUNDLE = "Cheatsheet/docker"
 POSTGRES_BUNDLE = "Cheatsheet/postgres"
@@ -70,6 +72,8 @@ DOCKER_META: dict[str, Any] = {
     "captured": "2026-12-01",
     "tags": ["containers"],
     "type": "cheatsheet",
+    "software": "Docker",
+    "status": "active",
     "metadata_path": "spoofed/path",
     "docker-compose": "v1.2",
     "platforms": ["linux", "macos"],
@@ -94,6 +98,8 @@ POSTGRES_META: dict[str, Any] = {
     "captured": "2026-11-15",
     "tags": ["database"],
     "type": "cheatsheet",
+    "software": "PostgreSQL",
+    "status": "archived",
     "docker-compose": "v2.0",
     "platforms": ["linux"],
     "pinned": False,
@@ -109,6 +115,8 @@ BACKUP_META: dict[str, Any] = {
     "captured": "2026-12-05",
     "tags": ["ops"],
     "type": "runbook",
+    "software": "Backup",
+    "status": "active",
     "platforms": ["linux"],
     "pinned": True,
     "priority": 1,
@@ -520,3 +528,144 @@ def test_missing_config_raises_spec_error_everywhere(tmp_path: Path) -> None:
         assert manager.is_stale() is True
     finally:
         manager.stop()
+
+
+# --------------------------------------------------------------------------- #
+# End-to-end field filters through the public tool, CLI ``--field``/``--fields``
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture()
+def search_manager(library: Path, tmp_path: Path):
+    manager = IndexManager(Index(tmp_path / "tool-fields.sqlite3", library), watch=False)
+    manager.start()
+    try:
+        yield manager
+    finally:
+        manager.stop()
+
+
+def _work_ids(payload: dict) -> list[str]:
+    return [work["work_id"] for work in payload["works"]]
+
+
+def test_annex_lib_search_fields_matches_exactly_and_case_insensitively(
+    search_manager,
+) -> None:
+    payload = annex_lib_search(search_manager, fields={"software": "DOCKER"})
+    assert _work_ids(payload) == ["docker"]
+    assert payload["total_works"] == 1
+    assert payload["query"]["fields"] == {"software": "DOCKER"}
+
+    punctuation = annex_lib_search(search_manager, fields={"docker-compose": "V1.2"})
+    assert _work_ids(punctuation) == ["docker"]
+    assert annex_lib_search(search_manager, fields={"docker-compose": "v1 2"})[
+        "total_works"
+    ] == 0
+
+    bool_and_number = annex_lib_search(search_manager, fields={"pinned": True, "priority": 1})
+    assert set(_work_ids(bool_and_number)) == {"docker", "backup"}
+
+
+def test_annex_lib_search_fields_matches_scalar_list_elements(search_manager) -> None:
+    payload = annex_lib_search(search_manager, fields={"platforms": "MACOS"})
+    assert _work_ids(payload) == ["docker"]
+
+    linux = annex_lib_search(search_manager, fields={"platforms": "linux"})
+    assert set(_work_ids(linux)) == {"docker", "postgres", "backup"}
+
+
+def test_annex_lib_search_fields_combines_multiple_fields_with_and(search_manager) -> None:
+    both = annex_lib_search(
+        search_manager, fields={"software": "docker", "status": "active"}
+    )
+    assert _work_ids(both) == ["docker"]
+    assert both["query"]["fields"] == {"software": "docker", "status": "active"}
+
+    mismatch = annex_lib_search(
+        search_manager, fields={"software": "docker", "status": "archived"}
+    )
+    assert mismatch["total_works"] == 0
+    assert _work_ids(mismatch) == []
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        ["software=docker"],
+        "software=docker",
+        {"": "docker"},
+        {"   ": "docker"},
+        {1: "docker"},
+        {"software": "   "},
+        {"software": ["docker"]},
+        {"software": {"nested": "no"}},
+        {"software": None},
+    ],
+)
+def test_annex_lib_search_rejects_invalid_fields(search_manager, fields: object) -> None:
+    with pytest.raises(ToolError) as failure:
+        annex_lib_search(search_manager, fields=fields)
+    assert failure.value.code == "invalid_argument"
+
+
+def test_cli_search_accepts_repeated_field_filters(library: Path, tmp_path: Path, capsys) -> None:
+    code = cli.main(
+        [
+            "search",
+            "--library",
+            str(library),
+            "--index",
+            str(tmp_path / "cli-field-filters.sqlite3"),
+            "--field",
+            "software=docker",
+            "--field",
+            "status=active",
+        ]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert _work_ids(payload) == ["docker"]
+    assert payload["query"]["fields"] == {
+        "software": "docker",
+        "status": "active",
+    }
+
+
+def test_cli_search_accepts_fields_json_object(library: Path, tmp_path: Path, capsys) -> None:
+    code = cli.main(
+        [
+            "search",
+            "--library",
+            str(library),
+            "--index",
+            str(tmp_path / "cli-fields-json.sqlite3"),
+            "--fields",
+            '{"software": "docker"}',
+        ]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert _work_ids(payload) == ["docker"]
+    assert payload["query"]["fields"] == {"software": "docker"}
+
+
+@pytest.mark.parametrize("bad_field", ["missing-equals", "=docker", "   =docker"])
+def test_cli_search_rejects_malformed_field_with_usage_error(
+    library: Path, tmp_path: Path, capsys, bad_field: str
+) -> None:
+    code = cli.main(
+        [
+            "search",
+            "--library",
+            str(library),
+            "--index",
+            str(tmp_path / "cli-field-malformed.sqlite3"),
+            "--field",
+            bad_field,
+        ]
+    )
+    assert code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["code"] == "usage"
+    assert "--field" in payload["error"]["message"]

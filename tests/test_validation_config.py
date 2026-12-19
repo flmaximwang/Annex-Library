@@ -19,7 +19,7 @@ WILEY_BUNDLE = "DOI/DOI-10.1002_smll.202311661"
 WILEY_META_PATH = f"{WILEY_BUNDLE}/metadata.json"
 
 DOI_ONLY = {
-    "schema": 1,
+    "schema": 2,
     "format": {
         "doi": r"^10\.\d{4,}/[^\s/]+(?:/[^\s/]+)*$",
         "stage": r"^library$",
@@ -30,6 +30,9 @@ DOI_ONLY = {
         "DOI": {
             "bundle": "DOI-{doi}",
             "entry_id": "DOI-{doi}",
+            "classification": "doi",
+            "kind": "paper",
+            "case_insensitive": True,
             "encode": {"doi": ["/", "_"]},
             "required": ["doi", "title", "source", "published", "captured", "stage", "tags", "journal"],
         }
@@ -37,7 +40,7 @@ DOI_ONLY = {
 }
 
 DOI_NARROWED = {
-    "schema": 1,
+    "schema": 2,
     "format": {
         "doi": r"^10\.1017/[^\s/]+$",
         "stage": r"^library$",
@@ -48,6 +51,9 @@ DOI_NARROWED = {
         "DOI": {
             "bundle": "DOI-{doi}",
             "entry_id": "DOI-{doi}",
+            "classification": "doi",
+            "kind": "paper",
+            "case_insensitive": True,
             "encode": {"doi": ["/", "_"]},
             "required": ["doi"],
         }
@@ -140,11 +146,7 @@ def test_disabled_collections_only_warn_and_are_not_validated(tmp_path: Path) ->
 
     result = annex_lib_check(_manager(root, tmp_path), path="Misc")
     assert result["ok"] is True
-    assert result["diagnostics"]
-    assert {p["rule"] for p in result["diagnostics"]} == {"collection.disabled"}
-    assert {p["severity"] for p in result["diagnostics"]} == {"warning"}
-    paths = [p["path"] for p in result["diagnostics"]]
-    assert len(paths) == len(set(paths))
+    assert result["diagnostics"] == []
 
 
 def test_invalid_config_is_an_explicit_error(tmp_path: Path) -> None:
@@ -161,9 +163,14 @@ def test_invalid_config_is_an_explicit_error(tmp_path: Path) -> None:
 
 def test_check_reports_the_effective_config(tmp_path: Path) -> None:
     root = build_fixture(tmp_path / "Library")
-    default = annex_lib_check(_manager(root, tmp_path))
-    assert default["config"]["source"] == "default"
-    assert default["config"]["path"] is None
+    config_path = root / "config.json"
+    config_path.unlink()
+    with pytest.raises(SpecError):
+        check_catalog(root)
+    with pytest.raises(ToolError) as missing:
+        annex_lib_check(_manager(root, tmp_path))
+    assert missing.value.code == "invalid_config"
+    assert "config.json" in str(missing.value)
 
     _write_json(root, "config.json", DOI_ONLY)
     configured = annex_lib_check(_manager(root, tmp_path))

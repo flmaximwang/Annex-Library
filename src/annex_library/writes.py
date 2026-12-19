@@ -512,14 +512,28 @@ def _prepare_save(
             )
         raise WriteError("invalid_argument", f"Missing required template metadata for {collection}")
 
-    bundle = handler.resolve_bundle(
-        root,
-        col_spec,
-        fields,
-        title_slug=title_slug,
-        ensure_safe=_ensure_safe,
-        conflict_error=lambda message, **detail: WriteError("conflict", message, **detail),
-    )
+    try:
+        bundle = handler.resolve_bundle(
+            root,
+            col_spec,
+            fields,
+            title_slug=title_slug,
+            ensure_safe=_ensure_safe,
+            conflict_error=lambda message, **detail: WriteError("conflict", message, **detail),
+        )
+    except ValueError as exc:
+        problems = [
+            problem
+            for problem in validate_metadata(f"{collection}/_", collection, fields, spec=spec)
+            if problem.get("severity") == "error" and problem.get("rule") != "bundle.name"
+        ]
+        if problems:
+            raise WriteError(
+                "validation_failed",
+                "Record metadata failed validation",
+                diagnostics=problems,
+            ) from exc
+        raise WriteError("invalid_argument", str(exc)) from exc
     if generated_id and (root / bundle).exists():
         raise WriteError(
             "conflict",

@@ -77,6 +77,7 @@ def assert_git_blob(root: Path, path: str) -> None:
 
 def doi_metadata(**updates) -> dict:
     return dict(
+        collection="DOI",
         doi="10.5555/save-collections",
         title="Save Collections Paper",
         source="publisher",
@@ -205,6 +206,7 @@ def test_save_allows_omitting_body_and_defaults_stage_captured_tags(writer, tmp_
     root = writer.index.library_root
     pdf = staged(tmp_path, "paper.pdf", _pdf_bytes("no-body"), binary=True)
     meta = {
+        "collection": "DOI",
         "doi": "10.5555/no-body",
         "title": "No Body Paper",
         "authors": ["Ada Lovelace"],
@@ -408,15 +410,40 @@ def test_selfhosted_save_allocates_a_utc_timestamp_bundle(writer, tmp_path: Path
 
 
 def test_selfhosted_save_rejects_a_caller_supplied_id(writer) -> None:
+    root = writer.index.library_root
+    explicit_id = "20260101T000000.000000Z"
+    saved = annex_lib_save(
+        writer,
+        metadata=selfhosted_metadata(id=explicit_id),
+        request_id="selfhosted-id",
+    )
+    assert saved["status"] == "committed"
+    assert saved["id"] == explicit_id
+    assert saved["entry_id"] == explicit_id
+    assert saved["bundle"] == f"SelfHosted/{explicit_id}"
+
+    config_path = root / "config.json"
+    config = json.loads(config_path.read_text(encoding="utf-8"))
+    config["collections"]["SelfHosted"]["auto_id"] = {
+        "template": "utc_timestamp",
+        "allow_explicit": False,
+    }
+    config_path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    git(root, "add", "config.json")
+    git(root, "commit", "-qm", "test: forbid explicit SelfHosted ids")
+    before = git(root, "rev-parse", "HEAD")
+
+    forbidden_id = "20260101T000000.000001Z"
     with pytest.raises(ToolError) as failure:
         annex_lib_save(
             writer,
-            metadata=selfhosted_metadata(id="20260101T000000.000000Z"),
-            request_id="selfhosted-id",
+            metadata=selfhosted_metadata(id=forbidden_id),
+            request_id="selfhosted-id-forbidden",
         )
     assert failure.value.code == "invalid_argument"
     assert "allocates" in str(failure.value)
-    assert not (writer.index.library_root / "SelfHosted").exists()
+    assert git(root, "rev-parse", "HEAD") == before
+    assert not (root / "SelfHosted" / forbidden_id).exists()
 
 
 # --------------------------------------------------------------------------- #
@@ -516,13 +543,19 @@ def test_video_save_conflicts_when_the_same_id_has_a_different_folder(
 def test_video_save_rejects_identifiers_with_separators_or_whitespace(writer, video_id: str) -> None:
     root = writer.index.library_root
     before = sorted(path.name for path in (root / "Bilibili").iterdir())
+    before_head = git(root, "rev-parse", "HEAD")
     with pytest.raises(ToolError) as failure:
         annex_lib_save(
             writer, metadata=video_metadata("Bilibili", video_id), request_id=f"video-bad-{video_id!r}"
         )
-    assert failure.value.code == "invalid_argument"
-    assert "metadata.video_id" in str(failure.value)
+    assert failure.value.code in {"invalid_argument", "validation_failed"}
+    assert "video_id" in str(failure.value) or any(
+        "video_id" in problem["rule"]
+        for problem in failure.value.detail.get("diagnostics", [])
+    )
     assert sorted(path.name for path in (root / "Bilibili").iterdir()) == before
+    assert not (root / "escape").exists()
+    assert git(root, "rev-parse", "HEAD") == before_head
 
 
 # --------------------------------------------------------------------------- #
@@ -531,15 +564,21 @@ def test_video_save_rejects_identifiers_with_separators_or_whitespace(writer, vi
 
 
 def test_collection_is_inferred_from_isbn_when_omitted(writer) -> None:
+    root = writer.index.library_root
+    before = git(root, "rev-parse", "HEAD")
     metadata = isbn_metadata()
     del metadata["collection"]
-    saved = annex_lib_save(writer, metadata=metadata, request_id="isbn-inferred")
-    assert saved["status"] == "committed"
-    assert saved["bundle"] == ISBN_BUNDLE
-    assert saved["record_path"] == f"{ISBN_BUNDLE}/summary.md"
+    with pytest.raises(ToolError) as failure:
+        annex_lib_save(writer, metadata=metadata, request_id="isbn-inferred")
+    assert failure.value.code == "invalid_argument"
+    assert "metadata.collection is required" in str(failure.value)
+    assert git(root, "rev-parse", "HEAD") == before
+    assert git(root, "status", "--porcelain") == ""
 
 
 def test_body_fallback_infers_misc_when_no_identifier_names_a_collection(writer) -> None:
+    root = writer.index.library_root
+    before = git(root, "rev-parse", "HEAD")
     metadata = dict(
         title="Journal Digest",
         source="feed",
@@ -549,12 +588,12 @@ def test_body_fallback_infers_misc_when_no_identifier_names_a_collection(writer)
         tags=["digest"],
         body="# Journal Digest\n",
     )
-    saved = annex_lib_save(writer, metadata=metadata, request_id="misc-inferred")
-    assert saved["status"] == "committed"
-    assert saved["bundle"] == f"Misc/{saved['id']}"
-    assert saved["entry_id"] == saved["id"]
-    assert TIMESTAMP_RE.fullmatch(saved["id"])
-    assert saved["record_path"] == f"{saved['bundle']}/summary.md"
+    with pytest.raises(ToolError) as failure:
+        annex_lib_save(writer, metadata=metadata, request_id="misc-inferred")
+    assert failure.value.code == "invalid_argument"
+    assert "metadata.collection is required" in str(failure.value)
+    assert git(root, "rev-parse", "HEAD") == before
+    assert git(root, "status", "--porcelain") == ""
 
 
 def test_video_metadata_without_a_collection_is_rejected(writer) -> None:
@@ -607,7 +646,7 @@ def test_save_auto_enriches_from_crossref_unless_local_is_true(writer, tmp_path:
     with pytest.raises(ToolError) as offline_fail:
         annex_lib_save(
             writer,
-            metadata={"doi": "10.5555/auto-enrich"},
+            metadata={"collection": "DOI", "doi": "10.5555/auto-enrich"},
             staged_files=[pdf],
             request_id="enrich-offline",
             local=True,
@@ -618,7 +657,7 @@ def test_save_auto_enriches_from_crossref_unless_local_is_true(writer, tmp_path:
     # With local=False (default), Crossref fills missing fields automatically.
     saved = annex_lib_save(
         writer,
-        metadata={"doi": "10.5555/auto-enrich"},
+        metadata={"collection": "DOI", "doi": "10.5555/auto-enrich"},
         staged_files=[pdf],
         request_id="enrich-online",
     )

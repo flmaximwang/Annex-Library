@@ -19,7 +19,6 @@ import pytest
 from annex_library import cli
 from annex_library.index import Index
 from annex_library.refresh import IndexManager
-from annex_library.spec import DEFAULT_CONFIG
 from annex_library.tool_table import TOOL_BY_NAME, make_tool_callable
 from annex_library.tools import ToolError, annex_lib_search, annex_lib_tag
 from annex_library.writes import WriteError, tag_records
@@ -42,6 +41,7 @@ WILEY_INITIAL_TAGS = [
     "conductive-AFM",
     "bioelectronics",
 ]
+_CONFIG_EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.json"
 
 
 def git(root: Path, *args: str) -> str:
@@ -80,7 +80,7 @@ def add_misc(root: Path, entry_id: str, title: str, tags: list[str]) -> str:
 
 
 def write_config_without(root: Path, collection: str) -> None:
-    payload = json.loads(DEFAULT_CONFIG)
+    payload = json.loads(_CONFIG_EXAMPLE.read_text(encoding="utf-8"))
     payload["collections"].pop(collection)
     (root / "config.json").write_text(
         json.dumps(payload, indent=2) + "\n", encoding="utf-8"
@@ -558,18 +558,36 @@ def test_global_rename_zero_matches_is_unchanged(writer):
     assert git(root, "status", "--porcelain") == status
 
 
-def test_global_rename_rejects_disabled_collection(writer):
+def test_global_rename_skips_unconfigured_collection_and_path_target_is_disabled(writer):
     root = writer.index.library_root
-    add_misc(root, "20261201T000000.000401Z", "Disabled rename", ["Projects/4N"])
+    meta_path = add_misc(
+        root, "20261201T000000.000401Z", "Disabled rename", ["Projects/4N"]
+    )
     writer.refresh_now()
     write_config_without(root, "Misc")
+    writer.refresh_now()
+    assert annex_lib_search(writer, title="Disabled rename")["total_works"] == 0
+    assert read_metadata(root, meta_path)["tags"] == ["Projects/4N"]
+
     before = git(root, "rev-parse", "HEAD")
+    result = annex_lib_tag(
+        writer,
+        rename_from="Projects/4N",
+        rename_to="Archive/4N",
+        request_id="rename-disabled",
+    )
+    assert result["status"] == "unchanged"
+    assert result["commit_sha"] is None
+    assert result["summary"] == {"matched": 0, "updated": 0, "unchanged": 0}
+    assert git(root, "rev-parse", "HEAD") == before
+    assert read_metadata(root, meta_path)["tags"] == ["Projects/4N"]
+
     with pytest.raises(ToolError) as failure:
         annex_lib_tag(
             writer,
-            rename_from="Projects/4N",
-            rename_to="Archive/4N",
-            request_id="rename-disabled",
+            paths=[meta_path],
+            add=["Archive/4N"],
+            request_id="tag-disabled-path",
         )
     assert failure.value.code == "collection_disabled"
     assert "Misc" in str(failure.value)

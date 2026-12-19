@@ -27,6 +27,7 @@ def writer(fixture_library, tmp_path):
 
 def paper(**updates):
     return dict(
+        collection="DOI",
         doi="10.5555/acceptance",
         title="Acceptance paper",
         source="publisher",
@@ -96,6 +97,7 @@ def test_save_rollback_and_committed_replay(writer, monkeypatch, tmp_path):
     git(root, "config", "user.name", "Fixture")
 
     misc = dict(
+        collection="Misc",
         title="Journal digest",
         source="feed",
         url="https://example.org/digest",

@@ -20,7 +20,7 @@ requires, and how to retry. For flags and defaults, run `annex-lib <cmd> --help`
 
 ```sh
 command -v git-annex   # must print a path
-annex-lib --version    # must be 0.4.0 or newer
+annex-lib --version    # must be 0.5.0 or newer
 ```
 
 `uv` does **not** provide git-annex. A missing git-annex blocks
@@ -34,9 +34,11 @@ Resolution order, first match wins:
 
 1. `--library PATH` (accepted before or after the subcommand)
 2. `$ANNEX_LIBRARY_ROOT`
-3. the Git root of the current directory, **if** that root contains `config.json` or a catalog collection directory
+3. the Git root of the current directory, **if** `looks_like_library(root)` is true — that root is a Git checkout (`.git`) carrying a schema 2 `config.json`
 
-Outside a Library checkout, `--library` or `$ANNEX_LIBRARY_ROOT` is required.
+Outside a Library checkout, `--library` or `$ANNEX_LIBRARY_ROOT` is required. A
+directory without `.git` or without `config.json` is not auto-detected as a
+Library; pass `--library` explicitly.
 Always confirm the resolved checkout before any write:
 
 ```sh
@@ -47,11 +49,28 @@ The SQLite index defaults to a per-user cache and must live **outside** the
 checkout. `--index` (or `$ANNEX_LIBRARY_INDEX`) selects another path; a path
 inside the Library is a `config` error (exit 2).
 
+### `config.json` is mandatory (schema 2)
+
+Every Library root must contain a schema 2 `config.json`. It defines the
+enabled collections (arbitrary safe single-segment names), their `bundle` /
+`entry_id` templates, `format` / `required` rules, `classification` handler,
+`auto_id`, `assets_dir`, and `kind`. There is **no built-in default config and
+no `DEFAULT_CONFIG` fallback**: a missing, unreadable, malformed, or schema-1
+`config.json` fails loudly with `invalid_config` (`SpecError` in library code)
+and never silently applies defaults. Start from `config.example.json` or a
+preset under `presets/`. Schema-1 checkouts must be migrated with
+[`migration/config/1-to-2/`](../../migration/config/1-to-2/README.md):
+
+```sh
+./migration/config/1-to-2/migrate.py /path/to/Library --dry-run
+./migration/config/1-to-2/migrate.py /path/to/Library
+```
+
 ## 2. Command surface
 
 | Command | Purpose |
 | --- | --- |
-| `search` | Find works/versions by DOI, ISBN, title, author, hierarchical tags, captured dates, collection or free text. |
+| `search` | Find works/versions by DOI, ISBN, title, author, hierarchical tags, captured dates, collection, metadata field filters (`--field` / `--fields` / MCP `fields`) or free text. |
 | `tags` | List the hierarchical tag tree with direct/subtree counts; filter with `--prefix` / `--collection` (CLI-only `--fmt tree`). |
 | `tag` | Add, remove, replace (`--set-tags`), or clear tags on one or more entries by `--paths`, or globally rename a tag subtree with `--rename-from` + `--rename-to`. |
 | `attachments` | List one bundle's tracked attachments and local availability by path or short `entry_id`. |
@@ -61,18 +80,22 @@ inside the Library is a `config` error (exit 2).
 | `extract-metadata` | Extract PDF metadata locally and optionally look up Crossref / OpenLibrary. |
 | `status` | Report the resolved Library, index and freshness. |
 
-`--metadata` and `--field-updates` take inline JSON, `@path/to/file.json`, or `-`
-for stdin. `--tags`, `--staged-files`, `--paths`, `--add`, `--remove`, and
-`--set-tags` are repeatable for lists. `search` also accepts CLI-only `--fmt
-table` with `--keys title,collection,...` for a human-readable listing, and
-`tags` accepts CLI-only `--fmt tree`; automation should keep the default JSON.
+`--metadata`, `--field-updates`, and `--fields` take inline JSON,
+`@path/to/file.json`, or `-` for stdin. `--tags`, `--staged-files`, `--paths`,
+`--add`, `--remove`, and `--set-tags` are repeatable for lists. `search` also
+accepts repeatable `--field KEY=VALUE` filters and CLI-only `--fmt table` with
+`--keys title,collection,...` for a human-readable listing; `tags` accepts
+CLI-only `--fmt tree`; automation should keep the default JSON.
 
 ## 3. What counts as a record
 
 Every enabled collection uses `metadata.json` + `summary.md` directly inside its
-bundle directory (non-configurable):
+bundle directory (non-configurable filenames). Collection names, bundle/path
+templates, attachment placement, kinds, and ID allocation all come from schema
+2 `config.json`—there is no hard-coded collection whitelist. Example collection
+layouts shipped in `config.example.json`:
 
-| Collection | Bundle path | Short `entry_id` | Everything else |
+| Collection (example) | Bundle path | Short `entry_id` | Everything else |
 | --- | --- | --- | --- |
 | `DOI` | `DOI/DOI-<doi with "/" → "_">/` | `DOI-<encoded_doi>` | `*-notes.md`, `skill/**`, `assets/**`, the PDF |
 | `ISBN` | `ISBN/ISBN-<isbn>/` | `ISBN-<isbn>` | chapter distillations, other Markdown, PDFs |
@@ -85,6 +108,9 @@ Rules that follow from this:
 * **Allowlist scanning:** only bundles containing `metadata.json` are catalog
   entries. Unrelated files (`assets/`, `skill/`, `*-notes.md`, chapter folders)
   are attachments or non-catalog files, never guessed into entries from filenames.
+  Top-level directories not named in `config.json["collections"]` are ignored
+  quietly by scanning/`check`; targeting them in a write or edit fails with
+  `collection_disabled`.
 * **`check` enforces pairs:** every bundle in an enabled collection must have
   both `metadata.json` and `summary.md` (an empty `summary.md` is valid);
   missing either or leaving bare files without `metadata.json` is an `error`.
@@ -92,6 +118,13 @@ Rules that follow from this:
   `version.entry_id` as the short ID (`DOI-10.1002_smll.202311661`,
   `ISBN-978-0-306-40615-7`, `BV1YZ4b6gEjv`, etc.). `attachments` and `edit`
   accept either a path or short `entry_id`.
+* **Configured behavior:** `classification` (`"doi"` / `"isbn"`, or omitted for
+  the base handler in `src/annex_library/classifications/`) selects
+  identifier-specific scanning, validation, bundle reuse, and enrichment;
+  `auto_id` controls service-allocated IDs; `assets_dir` places staged
+  attachments inside the bundle (omitted = bundle root); `kind` is recorded per
+  collection; `case_insensitive` folds case for template matching/collisions.
+  See [`docs/CATALOG-CONFIG.md`](../../docs/CATALOG-CONFIG.md).
 
 ## 4. Reading
 
@@ -106,6 +139,16 @@ Rules that follow from this:
   combines repeated tags with AND. By default each tag matches that tag and its
   descendants (`Projects` matches `Projects` and `Projects/4N课题`); pass
   `--exact-tags` (`exact_tags=true`) to match only the exact tag.
+* Metadata field filters match exact, case-insensitive, NFKC-normalized
+  key/value pairs while keeping punctuation significant (so `V1.2` matches
+  `v1.2` but `v1 2` does not). CLI: repeat `--field KEY=VALUE` for AND-combined
+  filters (for example `--field software=docker --field status=active`), or
+  pass one JSON object with `--fields '{"software": "docker"}'`. MCP:
+  `fields={"software": "docker"}`. Scalar list elements match individually;
+  booleans/numbers match their string forms; nested objects, blank values, and
+  null are not indexed. Non-object `fields`, invalid keys, or non-scalar/blank
+  values fail with `invalid_argument`. A malformed `--field` (missing `=` or
+  empty key) is a `usage` error with exit code 2.
 * Each version carries `entry_id`, `record_path`, `revision` (Git blob SHA-1 of
   `metadata.json`), `bundle`, `collection`, `kind`, `attachments`, and `extra`
   (including `metadata_path` and any `sources`).
@@ -140,8 +183,9 @@ Rules that follow from this:
 * `attachments --entry-id <id>` or `--path <path>` returns tracked attachments
   (`--refresh-local` re-probes git-annex).
 * `check --path <relative path>` validates structure and `config.json` rules.
-  When `config.json` is absent, built-in defaults apply; broken `config.json`
-  never falls back silently (`invalid_config`).
+  `config.json` is mandatory (schema 2); when it is missing, broken, or
+  schema-1 there is no default/fallback and the command fails with
+  `invalid_config`. Unconfigured top-level directories are ignored quietly.
 
 ## 5. Writing
 
@@ -157,12 +201,18 @@ replay). Reusing a `request_id` with a different payload fails with `conflict`.
 
 * `body` is **optional**. When omitted or empty, `save` creates an empty
   `summary.md`; otherwise `body` is written to pure Markdown `summary.md`.
-* `collection` is required for `Bilibili`, `YouTube`, `Vimeo`; inferred from
-  `doi` (`DOI`), `isbn` (`ISBN`), staged PDF identifiers, or `body` (`Misc`)
-  when omitted (pass `SelfHosted` explicitly when saving non-DOI/ISBN PDFs with
-  or without a body if you want `SelfHosted` rather than `Misc`).
-* Never pass `id` for `Misc` or `SelfHosted`; the service allocates the UTC
-  timestamp ID.
+* `collection` is **mandatory on every save** (`metadata.collection` names an
+  enabled collection in `config.json`); there is no inference from `doi`,
+  `isbn`, staged files, or `body`. Omission fails `invalid_argument`; an
+  unconfigured collection fails `collection_disabled`.
+* **`auto_id` and explicit IDs:** when the collection configures `auto_id`,
+  omitting its configured ID field (the `field` key, defaulting to the first
+  `entry_id` placeholder, e.g. `id`) makes the service allocate it from the
+  configured preset/template (`utc_timestamp`, `{YYYY-MM-DD}-{seq:3}`,
+  `{slug}`, etc.). Passing an explicit ID is allowed only when
+  `allow_explicit` is `true` (the default) and must satisfy the configured
+  format rules; when `allow_explicit: false`, passing that field fails
+  `invalid_argument`.
 * **PDF auto-extraction:** if `--staged-files` includes a `.pdf` and bibliography
   fields are incomplete, `save` runs local PDF extraction (`/Info`, XMP, first
   pages) and automatically queries Crossref (for DOI) or OpenLibrary (for ISBN)
@@ -175,16 +225,23 @@ replay). Reusing a `request_id` with a different payload fails with `conflict`.
 Attachments (`--staged-files`, repeated):
 
 * `*.md` (case-insensitive) goes to Git; all other files go to `git-annex`.
-* Placement: `DOI`/`ISBN` at the bundle root; `Misc`, `SelfHosted`, and videos
-  under `assets/`.
+* Placement follows the collection's configured `assets_dir`: when set (for
+  example `assets` for `Misc`, `SelfHosted`, and videos in
+  `config.example.json`) attachments go under `<bundle>/<assets_dir>/`; when
+  omitted (`DOI`/`ISBN` in the example config) they go at the bundle root.
 
 ### 5.3 edit
 
 * `--path` accepts `entry_id`, `bundle`, `metadata_path`, or `record_path`.
 * `--revision` must match the `revision` from `search` (SHA-1 of `metadata.json`).
 * `--field-updates` patches `metadata.json` only; `summary.md` is untouched.
-* Identifiers (`doi`, `DOI`, `id`, `pmid`, `arxiv_id`, `video_id`, `isbn`) are
-  immutable (`invalid_argument`).
+* Immutability is derived dynamically from the collection's active
+  `config.json`: every placeholder in its `bundle` and `entry_id` templates is
+  immutable (`invalid_argument`), and `DOI` is also immutable when
+  `classification: "doi"`. That covers `doi` for DOI, `isbn` for ISBN, `id` for
+  `Misc`/`SelfHosted`, `video_id`/`author`/`published` for video templates,
+  and any custom template fields; it is not a fixed global identifier list.
+  All other metadata fields can be patched.
 
 ### 5.4 tag
 
@@ -207,12 +264,12 @@ Attachments (`--staged-files`, repeated):
 | Exit | `error.code` | Meaning |
 | --- | --- | --- |
 | 0 | — | Success. |
-| 1 | `invalid_argument` | Bad argument, immutable identifier, `id` passed, invalid DOI/ISBN/revision. |
+| 1 | `invalid_argument` | Bad argument, missing `collection`, forbidden explicit `auto_id`, immutable template field, invalid DOI/ISBN/revision/fields. |
 | 1 | `not_found` | No record for the path or `entry_id`. |
 | 1 | `conflict` | Stale revision, existing different record/attachment, dirty Git state. |
 | 1 | `validation_failed` | Metadata violates `config.json` or built-in catalog rules. |
 | 1 | `collection_disabled` | `config.json` does not enable this collection. |
-| 1 | `invalid_config` | `config.json` is unreadable or malformed. |
+| 1 | `invalid_config` | `config.json` is missing, unreadable, malformed, or schema-1 (no `DEFAULT_CONFIG` fallback). |
 | 1 | `export_conflict` | Export destination is non-empty without `--sync`/`--overwrite`, its `manifest.json` is invalid/unsafe, or a managed link cannot be refreshed safely. |
 | 1 | `annex_fetch_failed` | `--fetch` could not run `git annex get` for missing annex-tracked attachments. |
 | 1 | `annex_status_failed` | Unable to query git-annex availability for attachments. |

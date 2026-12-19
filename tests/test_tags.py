@@ -17,6 +17,7 @@ from annex_library.normalize import (
     validate_tag_syntax,
 )
 from annex_library.refresh import IndexManager
+from annex_library.spec import parse_spec
 from annex_library.tools import (
     ToolError,
     annex_lib_check,
@@ -27,6 +28,13 @@ from annex_library.tools import (
 )
 from annex_library.validation import validate_metadata
 from tests.fixtures import _run, _write, _write_json, clone_fixture
+
+_CONFIG_EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.json"
+_SCHEMA2_SPEC = parse_spec(
+    _CONFIG_EXAMPLE.read_text(encoding="utf-8"),
+    source="file",
+    path=_CONFIG_EXAMPLE,
+)
 
 
 # --------------------------------------------------------------------------- #
@@ -124,6 +132,7 @@ def _diagnostics(tags: object) -> list[dict]:
         "Misc/20261201T000000.000001Z",
         "Misc",
         _misc_fields(tags),
+        spec=_SCHEMA2_SPEC,
         metadata_path="Misc/20261201T000000.000001Z/metadata.json",
     )
 
@@ -357,6 +366,9 @@ def tag_library(tmp_path: Path) -> Path:
     root = tmp_path / "TagLibrary"
     root.mkdir(parents=True, exist_ok=True)
     _run(root, "init", "-q", ".")
+    _write(root, "config.json", _CONFIG_EXAMPLE.read_text(encoding="utf-8"))
+    _run(root, "add", "config.json")
+    _run(root, "commit", "-qm", "fixture: schema 2 config.json")
     for entry_id, tags in TAG_ENTRIES.items():
         _add_misc(root, entry_id, f"Tagged entry {entry_id[-2:]}", tags)
     return root
@@ -440,21 +452,21 @@ def test_search_rejects_invalid_query_tags(tag_manager, tag: str) -> None:
 
 
 def test_schema_version_is_3_and_v2_cache_is_rebuilt(tag_library: Path, tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 3
+    assert SCHEMA_VERSION == 4
     index_path = tmp_path / "v2.sqlite3"
     index = Index(index_path, tag_library)
     index.build()
-    assert index.meta("schema_version") == "3"
+    assert index.meta("schema_version") == "4"
     index.close()
 
     with sqlite3.connect(index_path) as conn:
-        conn.execute("UPDATE meta SET value = '2' WHERE key = 'schema_version'")
+        conn.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
         conn.commit()
 
     manager = IndexManager(Index(index_path, tag_library), watch=False)
     manager.start()
     try:
-        assert manager.index.meta("schema_version") == "3"
+        assert manager.index.meta("schema_version") == "4"
         payload = annex_lib_search(manager, tags=["Projects/4N课题"])
         assert payload["total_works"] == 3
     finally:

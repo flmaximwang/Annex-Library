@@ -26,6 +26,7 @@ def writer(fixture_library, tmp_path):
 
 def paper(**updates):
     return dict(
+        collection="DOI",
         doi="10.5555/acceptance",
         title="Acceptance paper",
         source="publisher",
@@ -41,7 +42,7 @@ def paper(**updates):
 
 
 DOI_ONLY = {
-    "schema": 1,
+    "schema": 2,
     "format": {
         "doi": r"^10\.\d{4,}/[^\s/]+(?:/[^\s/]+)*$",
         "stage": r"^library$",
@@ -52,6 +53,9 @@ DOI_ONLY = {
         "DOI": {
             "bundle": "DOI-{doi}",
             "entry_id": "DOI-{doi}",
+            "classification": "doi",
+            "kind": "paper",
+            "case_insensitive": True,
             "encode": {"doi": ["/", "_"]},
             "required": [
                 "doi",
@@ -83,6 +87,8 @@ DOI_REQUIRES_JOURNAL = {
 def write_config(root, payload):
     text = payload if isinstance(payload, str) else json.dumps(payload, indent=2) + "\n"
     (root / "config.json").write_text(text, encoding="utf-8")
+    git(root, "add", "config.json")
+    git(root, "commit", "-qm", "test: update config.json")
 
 
 def assert_no_commit(root, before):
@@ -98,6 +104,7 @@ def test_save_rejects_disabled_collection(writer):
         annex_lib_save(
             writer,
             metadata={
+                "collection": "ISBN",
                 "isbn": "9780262033848",
                 "title": "Introduction to Algorithms",
                 "source": "publisher",
@@ -128,10 +135,15 @@ def test_save_rejects_invalid_config(writer):
 
 def test_save_uses_default_spec_without_config(writer):
     root = writer.index.library_root
-    saved = annex_lib_save(writer, metadata=paper(), request_id="default-spec")
-    assert saved["status"] == "committed"
-    assert saved["bundle"] == "DOI/DOI-10.5555_acceptance"
-    assert git(root, "rev-parse", "HEAD") == saved["commit_sha"]
+    (root / "config.json").unlink()
+    git(root, "add", "-A")
+    git(root, "commit", "-qm", "test: remove config.json")
+    before = git(root, "rev-parse", "HEAD")
+    with pytest.raises(ToolError) as failure:
+        annex_lib_save(writer, metadata=paper(), request_id="missing-config")
+    assert failure.value.code == "invalid_config"
+    assert "config.json" in str(failure.value)
+    assert_no_commit(root, before)
 
 
 def test_save_rejects_doi_when_format_is_narrowed(writer):
@@ -169,17 +181,28 @@ def test_save_enforces_configured_required_field(writer):
 def test_edit_rejects_disabled_collection(writer):
     root = writer.index.library_root
     write_config(root, DOI_ONLY)
-    work = annex_lib_search(writer, collection="Misc")["works"][0]
-    version = work["versions"][0]
+    writer.refresh_now()
+    assert annex_lib_search(writer, collection="Misc")["total_works"] == 0
     before = git(root, "rev-parse", "HEAD")
     with pytest.raises(ToolError) as failure:
         annex_lib_edit(
             writer,
-            path=version["entry_id"],
-            revision=version["revision"],
+            path="Misc/20261121T125651.861607Z",
+            revision="0" * 40,
             field_updates={"tags": ["edited"]},
             request_id="edit-disabled",
         )
     assert failure.value.code == "collection_disabled"
     assert "config.json" in str(failure.value)
+    assert_no_commit(root, before)
+
+    with pytest.raises(ToolError) as unindexed:
+        annex_lib_edit(
+            writer,
+            path="20261121T125651.861607Z",
+            revision="0" * 40,
+            field_updates={"tags": ["edited"]},
+            request_id="edit-unindexed",
+        )
+    assert unindexed.value.code == "not_found"
     assert_no_commit(root, before)

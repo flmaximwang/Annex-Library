@@ -29,9 +29,14 @@ from annex_library.classifications.isbn import (
     isbn_from_bundle,
     canonical_isbn,
 )
-from annex_library.spec import DEFAULT_CONFIG, parse_spec
+from annex_library.spec import parse_spec
 
-_DEFAULT_SPEC = parse_spec(DEFAULT_CONFIG, source="default")
+_CONFIG_EXAMPLE = Path(__file__).resolve().parents[1] / "config.example.json"
+_DEFAULT_SPEC = parse_spec(
+    _CONFIG_EXAMPLE.read_text(encoding="utf-8"),
+    source="file",
+    path=_CONFIG_EXAMPLE,
+)
 
 
 class ConflictError(Exception):

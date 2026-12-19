@@ -176,6 +176,13 @@ def build_fixture(root: Path, *, with_annex: bool = True) -> Path:
     _run(root, "init", "-q", ".")
     _write(root, ".gitattributes", GIT_ANEX_ATTRS)
     _write(root, "README.md", "# Fixture Library\n\nDisposable checkout for tests.\n")
+    _write(
+        root,
+        "config.json",
+        (Path(__file__).resolve().parents[1] / "config.example.json").read_text(
+            encoding="utf-8"
+        ),
+    )
 
     # --- DOI: flat two-level bundles (DOI/DOI-<encoded>/{metadata.json,summary.md})
     wiley_bundle = "DOI/DOI-10.1002_smll.202311661"
@@ -260,7 +267,11 @@ def build_fixture(root: Path, *, with_annex: bool = True) -> Path:
     _write(root, f"{isbn_bundle}/ch01/skills/skill-x/SKILL.md", "# skill\n")
 
     _run(root, "annex", "init", "-q", check=False) if with_annex else None
-    _run(root, "add", ".gitattributes", "README.md") if with_annex else _run(root, "add", "-A")
+    (
+        _run(root, "add", ".gitattributes", "README.md", "config.json")
+        if with_annex
+        else _run(root, "add", "-A")
+    )
     _run(root, "commit", "-qm", "fixture: initial library")
 
     if with_annex:

@@ -1,18 +1,17 @@
-"""Catalog configuration: built-in rules, ``config.json`` parsing, formats and templates.
+"""Catalog configuration: schema 2 ``config.json`` parsing, formats and templates.
 
-A Library checkout may carry a ``config.json`` at its root that declares
+A Library checkout must carry a ``config.json`` at its root that declares
 project-level field format rules, enabled catalog collections, and each
 collection's ``bundle`` / ``entry_id`` templates, ``encode`` mappings,
-``required`` metadata fields, and per-collection ``format`` overrides.
+``required`` metadata fields, optional classification / auto-ID / assets /
+kind / case-insensitivity settings, and per-collection ``format`` overrides.
 
 ``docs/CATALOG-CONFIG.md`` is the user-facing contract; this module is its
 single implementation:
 
-* :data:`DEFAULT_CONFIG` holds the built-in JSON rules used when
-  ``config.json`` is absent. It matches ``config.example.json``.
-* :func:`parse_spec` validates one JSON document strictly. A file that exists
-  but is malformed never falls back to the defaults.
-* :func:`load_spec` reads ``<root>/config.json`` when it is present.
+* :func:`parse_spec` validates one schema 2 JSON document strictly.
+* :func:`load_spec` reads ``<root>/config.json`` and fails loudly when it is
+  absent, malformed, or invalid; there is no built-in default config.
 * :class:`FormatRule` checks scalar field values against regexes or the
   calendar-aware ``YYYY-MM-dd`` token.
 * :class:`Template` renders and verifies ``bundle`` and ``entry_id`` patterns.
@@ -27,7 +26,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from .catalog import COLLECTIONS
+from .auto_id import AutoIdSpec, parse_auto_id
+from .classifications import KNOWN_CLASSIFICATIONS
 
 CONFIG_NAME = "config.json"
 METADATA_NAME = "metadata.json"
@@ -37,175 +37,6 @@ _DATE_TOKEN = "YYYY-MM-dd"
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _PLACEHOLDER_RE = re.compile(r"\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _BRACE_CHECK_RE = re.compile(r"\{[^}]*\}")
-
-DEFAULT_CONFIG = json.dumps(
-    {
-        "schema": 1,
-        "format": {
-            "doi": r"^10\.\d{4,}/[^\s/]+(?:/[^\s/]+)*$",
-            "isbn": r"^(?:97[89][- ]?)?(?:\d[- ]?){9}[\dXx]$",
-            "video_id": r"^[^/\\\s]+$",
-            "stage": r"^library$",
-            "published": _DATE_TOKEN,
-            "captured": _DATE_TOKEN,
-        },
-        "collections": {
-            "DOI": {
-                "bundle": "DOI-{doi}",
-                "entry_id": "DOI-{doi}",
-                "encode": {"doi": [["/", "_"], [":", "_"], ["<", "_"], [">", "_"]]},
-                "required": [
-                    "doi",
-                    "title",
-                    "source",
-                    "url",
-                    "published",
-                    "captured",
-                    "stage",
-                    "tags",
-                    "authors",
-                    "version_type",
-                ],
-                "format": {
-                    "published": [_DATE_TOKEN, r"^\d{4}-(?:0[1-9]|1[0-2])$", r"^\d{4}$", r"^unknown$"],
-                },
-            },
-            "ISBN": {
-                "bundle": "ISBN-{isbn}",
-                "entry_id": "ISBN-{isbn}",
-                "required": [
-                    "isbn",
-                    "title",
-                    "source",
-                    "published",
-                    "captured",
-                    "stage",
-                    "tags",
-                    "authors",
-                ],
-                "format": {
-                    "published": [_DATE_TOKEN, r"^\d{4}-(?:0[1-9]|1[0-2])$", r"^\d{4}$", r"^unknown$"],
-                },
-            },
-            "Misc": {
-                "bundle": "{id}",
-                "entry_id": "{id}",
-                "required": [
-                    "id",
-                    "title",
-                    "source",
-                    "url",
-                    "captured",
-                    "stage",
-                    "tags",
-                ],
-                "format": {
-                    "id": r"^\d{8}T\d{6}\.\d{6}Z$",
-                    "published": [
-                        _DATE_TOKEN,
-                        r"^\d{4}-(?:0[1-9]|1[0-2])(?:\s*~\s*\d{4}-(?:0[1-9]|1[0-2]))?$",
-                        r"^\d{4}$",
-                        r"^unknown$",
-                    ],
-                },
-            },
-            "SelfHosted": {
-                "bundle": "{id}",
-                "entry_id": "{id}",
-                "required": [
-                    "id",
-                    "title",
-                    "source",
-                    "url",
-                    "published",
-                    "captured",
-                    "stage",
-                    "tags",
-                ],
-                "format": {
-                    "id": r"^[^/\\\s]+$",
-                    "published": [_DATE_TOKEN, r"^\d{4}-(?:0[1-9]|1[0-2])$", r"^\d{4}$", r"^unknown$"],
-                },
-            },
-            "Bilibili": {
-                "bundle": "{video_id}/{author}_{published}_*",
-                "entry_id": "{video_id}",
-                "required": [
-                    "video_id",
-                    "title",
-                    "source",
-                    "url",
-                    "published",
-                    "captured",
-                    "stage",
-                    "tags",
-                    "authors",
-                ],
-                "format": {
-                    "published": [
-                        _DATE_TOKEN,
-                        r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$",
-                    ],
-                    "captured": [
-                        _DATE_TOKEN,
-                        r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$",
-                    ],
-                },
-            },
-            "YouTube": {
-                "bundle": "{video_id}/{author}_{published}_*",
-                "entry_id": "{video_id}",
-                "required": [
-                    "video_id",
-                    "title",
-                    "source",
-                    "url",
-                    "published",
-                    "captured",
-                    "stage",
-                    "tags",
-                    "authors",
-                ],
-                "format": {
-                    "published": [
-                        _DATE_TOKEN,
-                        r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$",
-                    ],
-                    "captured": [
-                        _DATE_TOKEN,
-                        r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$",
-                    ],
-                },
-            },
-            "Vimeo": {
-                "bundle": "{video_id}/{author}_{published}_*",
-                "entry_id": "{video_id}",
-                "encode": {"published": ["unknown", "NA"]},
-                "required": [
-                    "video_id",
-                    "title",
-                    "source",
-                    "url",
-                    "published",
-                    "captured",
-                    "stage",
-                    "tags",
-                    "authors",
-                ],
-                "format": {
-                    "published": [
-                        _DATE_TOKEN,
-                        r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})$",
-                        r"^unknown$",
-                    ],
-                },
-            },
-        },
-    },
-    ensure_ascii=False,
-    indent=2,
-) + "\n"
-
 
 # --------------------------------------------------------------------------- #
 # Errors
@@ -429,6 +260,11 @@ class CollectionSpec:
     required: tuple[str, ...]
     formats: dict[str, FormatRule]
     own_formats: dict[str, FormatRule]
+    classification: str | None = None
+    auto_id: AutoIdSpec | None = None
+    assets_dir: str | None = None
+    kind: str | None = None
+    case_insensitive: bool = False
 
     @property
     def id_field(self) -> str | None:
@@ -491,8 +327,9 @@ class CollectionSpec:
         values = self.template_values(fields)
         if values is None:
             return False
-        case_insensitive = self.name == "DOI"
-        return self.bundle.matches(actual_bundle, values, case_insensitive=case_insensitive)
+        return self.bundle.matches(
+            actual_bundle, values, case_insensitive=self.case_insensitive
+        )
 
     def validate_field(self, field: str, value: object) -> str | None:
         rule = self.formats.get(field)
@@ -505,6 +342,16 @@ class CollectionSpec:
             "bundle": self.bundle.raw,
             "entry_id": self.entry_id.raw,
         }
+        if self.classification is not None:
+            data["classification"] = self.classification
+        if self.auto_id is not None:
+            data["auto_id"] = self.auto_id.to_json(default_field=self.id_field)
+        if self.assets_dir is not None:
+            data["assets_dir"] = self.assets_dir
+        if self.kind is not None:
+            data["kind"] = self.kind
+        if self.case_insensitive:
+            data["case_insensitive"] = True
         if self.encode:
             data["encode"] = {
                 field: list(pairs[0]) if len(pairs) == 1 else [list(pair) for pair in pairs]
@@ -551,7 +398,86 @@ class CatalogSpec:
 # --------------------------------------------------------------------------- #
 
 _TOP_LEVEL_KEYS = frozenset({"schema", "format", "collections"})
-_COLLECTION_KEYS = frozenset({"bundle", "entry_id", "encode", "required", "format"})
+_COLLECTION_KEYS = frozenset(
+    {
+        "bundle",
+        "entry_id",
+        "encode",
+        "required",
+        "format",
+        "classification",
+        "auto_id",
+        "assets_dir",
+        "kind",
+        "case_insensitive",
+    }
+)
+
+
+def _validate_collection_name(name: object, path: Path | None) -> str:
+    if not isinstance(name, str) or not name or name != name.strip():
+        raise SpecError(
+            f"collections.{name}: invalid collection name {name!r}",
+            path=path,
+        )
+    if any(char in name for char in ("/", "\\", "\x00")):
+        raise SpecError(
+            f"collections.{name}: invalid collection name {name!r}",
+            path=path,
+        )
+    if name in {".", ".."} or name.startswith(".") or name == CONFIG_NAME:
+        raise SpecError(
+            f"collections.{name}: invalid collection name {name!r}",
+            path=path,
+        )
+    return name
+
+
+def _parse_classification(raw: object, key: str, path: Path | None) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or raw not in KNOWN_CLASSIFICATIONS:
+        raise SpecError(
+            f"{key}: unknown classification {raw!r}; expected one of "
+            + ", ".join(sorted(KNOWN_CLASSIFICATIONS)),
+            path=path,
+        )
+    return raw
+
+
+def _parse_assets_dir(raw: object, key: str, path: Path | None) -> str | None:
+    if raw is None or raw == "":
+        return None
+    if (
+        not isinstance(raw, str)
+        or not raw.strip()
+        or raw != raw.strip()
+        or raw.startswith("/")
+        or raw.endswith("/")
+        or "\\" in raw
+        or "\x00" in raw
+    ):
+        raise SpecError(f"{key}: invalid assets_dir {raw!r}", path=path)
+    segments = raw.split("/")
+    if any(not segment or segment in {".", ".."} for segment in segments):
+        raise SpecError(f"{key}: invalid assets_dir {raw!r}", path=path)
+    return raw
+
+
+def _parse_kind(raw: object, key: str, path: Path | None) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise SpecError(f"{key}: must be a nonempty string", path=path)
+    return raw.strip()
+
+
+def _parse_bool(raw: object, key: str, path: Path | None) -> bool:
+    if raw is None:
+        return False
+    if not isinstance(raw, bool):
+        raise SpecError(f"{key}: must be a boolean", path=path)
+    return raw
 
 
 def _unknown_keys(table: dict, allowed: frozenset[str], key: str, path: Path | None) -> None:
@@ -647,6 +573,23 @@ def _parse_collection(
     encode = _parse_encode(table.get("encode"), f"{key}.encode", path)
     required = _string_list(table.get("required"), f"{key}.required", path)
     own_formats = _parse_formats(table.get("format"), f"{key}.format", path)
+    classification = _parse_classification(
+        table.get("classification"), f"{key}.classification", path
+    )
+    assets_dir = _parse_assets_dir(table.get("assets_dir"), f"{key}.assets_dir", path)
+    kind = _parse_kind(table.get("kind"), f"{key}.kind", path)
+    case_insensitive = _parse_bool(
+        table.get("case_insensitive"), f"{key}.case_insensitive", path
+    )
+    try:
+        auto_id = parse_auto_id(
+            table.get("auto_id"),
+            default_field=entry_id.placeholders[0] if entry_id.placeholders else None,
+            key=f"{key}.auto_id",
+            path=path,
+        )
+    except ValueError as exc:
+        raise SpecError(str(exc), path=path) from exc
     effective_formats = {**global_formats, **own_formats}
     return CollectionSpec(
         name=name,
@@ -656,6 +599,11 @@ def _parse_collection(
         required=required,
         formats=effective_formats,
         own_formats=own_formats,
+        classification=classification,
+        auto_id=auto_id,
+        assets_dir=assets_dir,
+        kind=kind,
+        case_insensitive=case_insensitive,
     )
 
 
@@ -677,9 +625,15 @@ def parse_spec(
         raise SpecError("schema: missing required key", path=path)
     schema = data["schema"]
     if isinstance(schema, bool) or not isinstance(schema, int):
-        raise SpecError("schema: must be the integer 1", path=path)
-    if schema != 1:
-        raise SpecError(f"schema: unsupported schema {schema}; expected 1", path=path)
+        raise SpecError("schema: must be the integer 2", path=path)
+    if schema == 1:
+        raise SpecError(
+            "schema: unsupported schema 1; expected 2 "
+            "(see migration/config/1-to-2/ to upgrade)",
+            path=path,
+        )
+    if schema != 2:
+        raise SpecError(f"schema: unsupported schema {schema}; expected 2", path=path)
 
     formats = _parse_formats(data.get("format"), "format", path)
 
@@ -688,14 +642,18 @@ def parse_spec(
         raise SpecError("collections: must be an object", path=path)
 
     collections: dict[str, CollectionSpec] = {}
+    seen_folded: dict[str, str] = {}
     for name, table in collections_value.items():
-        if name not in COLLECTIONS:
+        valid_name = _validate_collection_name(name, path)
+        folded = valid_name.casefold()
+        if folded in seen_folded:
             raise SpecError(
-                f"collections.{name}: unknown collection; expected one of "
-                + ", ".join(COLLECTIONS),
+                f"collections.{valid_name}: duplicate collection name "
+                f"colliding with {seen_folded[folded]!r}",
                 path=path,
             )
-        collections[name] = _parse_collection(name, table, formats, path)
+        seen_folded[folded] = valid_name
+        collections[valid_name] = _parse_collection(valid_name, table, formats, path)
 
     return CatalogSpec(
         schema=schema,
@@ -707,16 +665,16 @@ def parse_spec(
 
 
 def load_spec(root: Path) -> CatalogSpec:
-    """Load ``<root>/config.json``, or the built-in defaults when it is absent.
-
-    A file that exists but cannot be read, decoded as UTF-8, or parsed raises
-    :class:`SpecError`; the defaults are never substituted for a broken file.
-    """
+    """Load ``<root>/config.json``, failing loudly when it is absent or invalid."""
     path = Path(root) / CONFIG_NAME
     try:
         text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return parse_spec(DEFAULT_CONFIG, source="default", path=None)
+    except FileNotFoundError as exc:
+        raise SpecError(
+            f"missing required {CONFIG_NAME}; create a schema 2 {CONFIG_NAME} "
+            "(see config.example.json or presets/)",
+            path=path,
+        ) from exc
     except UnicodeDecodeError as exc:
         raise SpecError(f"invalid UTF-8: {exc}", path=path) from exc
     except OSError as exc:

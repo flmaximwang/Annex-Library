@@ -6,29 +6,42 @@ from pathlib import Path
 import pytest
 
 from annex_library.spec import parse_spec
-from annex_library.validation import DEFAULT_SPEC
 
-PRESETS = Path(__file__).resolve().parents[1] / "presets"
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE_PATH = REPO_ROOT / "config.example.json"
+PRESETS = REPO_ROOT / "presets"
 PRESET_PATHS = sorted(PRESETS.glob("*.json"))
+
+EXAMPLE_SPEC = parse_spec(
+    EXAMPLE_PATH.read_text(encoding="utf-8"), source="file", path=EXAMPLE_PATH
+)
+EXAMPLE_RAW = json.loads(EXAMPLE_PATH.read_text(encoding="utf-8"))
 
 
 def parsed(path: Path):
     return parse_spec(path.read_text(encoding="utf-8"), source="file", path=path)
 
 
-def test_presets_cover_every_default_collection() -> None:
-    assert {path.stem for path in PRESET_PATHS} == set(DEFAULT_SPEC.collections)
+def test_presets_cover_every_example_collection() -> None:
+    assert len(PRESET_PATHS) == 7
+    assert {path.stem for path in PRESET_PATHS} == set(EXAMPLE_SPEC.collections)
 
 
 @pytest.mark.parametrize("path", PRESET_PATHS, ids=lambda path: path.stem)
 def test_preset_is_a_valid_single_collection_config(path: Path) -> None:
     spec = parsed(path)
+    assert spec.schema == 2
     assert spec.source == "file"
     assert spec.path == path
     assert spec.enabled(path.stem)
-    assert [name for name in DEFAULT_SPEC.collections if spec.enabled(name)] == [path.stem]
-    assert spec.describe()["format"] == DEFAULT_SPEC.describe()["format"]
-    assert spec.describe()["collections"][path.stem] == DEFAULT_SPEC.describe()["collections"][path.stem]
+    assert [name for name in EXAMPLE_SPEC.collections if spec.enabled(name)] == [path.stem]
+    assert spec.describe()["format"] == EXAMPLE_SPEC.describe()["format"]
+    assert spec.describe()["collections"][path.stem] == EXAMPLE_SPEC.describe()["collections"][path.stem]
+
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["schema"] == 2
+    assert raw["format"] == EXAMPLE_RAW["format"]
+    assert raw["collections"] == {path.stem: EXAMPLE_RAW["collections"][path.stem]}
 
 
 def test_presets_merge_into_one_config() -> None:
@@ -38,7 +51,10 @@ def test_presets_merge_into_one_config() -> None:
         "format": docs[0]["format"],
         "collections": {name: col for doc in docs for name, col in doc["collections"].items()},
     }
+    assert merged["schema"] == 2
+    assert merged["format"] == EXAMPLE_RAW["format"]
+    assert merged["collections"] == EXAMPLE_RAW["collections"]
     spec = parse_spec(json.dumps(merged), source="file")
-    assert set(spec.collections) == set(DEFAULT_SPEC.collections)
-    for name in DEFAULT_SPEC.collections:
-        assert spec.describe()["collections"][name] == DEFAULT_SPEC.describe()["collections"][name]
+    assert spec.schema == 2
+    assert spec.describe()["format"] == EXAMPLE_SPEC.describe()["format"]
+    assert spec.describe()["collections"] == EXAMPLE_SPEC.describe()["collections"]

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -31,6 +32,7 @@ _NATIVE_PATH = WindowsPath if sys.platform == "win32" else PosixPath
 
 _LINK_CLSID = bytes.fromhex("0114020000000000C000000000000046")
 _LINK_HEADER_SIZE = 0x4C
+_LINK_FLAG_HAS_LINK_TARGET_ID_LIST = 0x01
 _LINK_FLAG_HAS_LINK_INFO = 0x02
 _LINK_FLAG_HAS_WORKING_DIR = 0x10
 _LINK_FLAG_IS_UNICODE = 0x80
@@ -39,6 +41,16 @@ _LINK_INFO_HEADER_SIZE_STANDARD = 0x1C
 _LINK_INFO_FLAG_VOLUME_ID_AND_LOCAL_BASE_PATH = 0x01
 _DRIVE_FIXED = 3
 _TERMINAL_BLOCK = b"\x00\x00\x00\x00"
+_ROOT_ITEM_MY_COMPUTER = bytes.fromhex(
+    "14001f50e04fd020ea3a6910a2d808002b30309d"
+)
+_DRIVE_ITEM_SIZE = 25
+_DRIVE_ITEM_CLASS = 0x2F
+_FILE_ENTRY_CLASS_DIRECTORY = 0x31
+_FILE_ENTRY_CLASS_FILE = 0x32
+_FILE_ENTRY_CLASS_UNICODE_NAME = 0x04
+_FILE_ENTRY_EXTENSION_VERSION = 9
+_FILE_ENTRY_EXTENSION_SIGNATURE = 0xBEEF0004
 
 _PS_PAYLOAD_ENV = "ANNEX_LIBRARY_EXPORT_LNK_PAYLOAD"
 _PS_SCRIPT = """
@@ -105,6 +117,92 @@ def _ansi_encode(text: str) -> bytes:
         return text.encode("cp1252", errors="replace")
 
 
+def _drive_shell_item(drive_letter: str) -> bytes:
+    """Build a 0x2F volume ITEMID for ``<drive>:\\``."""
+    name = (drive_letter + ":\\").encode("ascii") + b"\x00"
+    body = bytes([_DRIVE_ITEM_CLASS]) + name
+    return (
+        struct.pack("<H", _DRIVE_ITEM_SIZE)
+        + body
+        + b"\x00" * (_DRIVE_ITEM_SIZE - 2 - len(body))
+    )
+
+
+def _file_entry_shell_item(component: str, *, is_directory: bool) -> bytes:
+    """Build one 0x31/0x32 (or 0x35/0x36 UTF-16) file-entry ITEMID."""
+    class_type = (
+        _FILE_ENTRY_CLASS_DIRECTORY if is_directory else _FILE_ENTRY_CLASS_FILE
+    )
+    if component.isascii():
+        primary = component.encode("ascii") + b"\x00"
+    else:
+        class_type |= _FILE_ENTRY_CLASS_UNICODE_NAME
+        primary = component.encode("utf-16-le") + b"\x00\x00"
+
+    body = bytearray()
+    body.extend((class_type, 0x00))
+    body += struct.pack("<I", 0)  # file size
+    body += struct.pack("<I", 0)  # FAT modification date/time
+    body += struct.pack("<H", 0x10 if is_directory else 0x20)
+    body += primary
+    if len(body) % 2:
+        body += b"\x00"
+
+    first_extension_offset = 2 + len(body)
+    long_name = component.encode("utf-16-le") + b"\x00\x00"
+    extension_length = 36 + len(long_name) + 2
+    if (
+        first_extension_offset > 0xFFFF
+        or extension_length > 0xFFFF
+        or 2 + len(body) + extension_length > 0xFFFF
+    ):
+        return b""
+    extension = bytearray()
+    extension += struct.pack("<H", 0)  # extension size placeholder
+    extension += struct.pack("<H", _FILE_ENTRY_EXTENSION_VERSION)
+    extension += struct.pack("<I", _FILE_ENTRY_EXTENSION_SIGNATURE)
+    extension += struct.pack("<I", 0)  # creation FAT date/time
+    extension += struct.pack("<I", 0)  # last access FAT date/time
+    long_name_offset_pos = len(extension)
+    extension += struct.pack("<H", 0)
+    extension += b"\x00\x00"  # version >= 7 unknown
+    extension += b"\x00" * 8  # NTFS file reference
+    extension += b"\x00" * 8  # unknown
+    long_name_offset = len(extension)
+    extension[long_name_offset_pos : long_name_offset_pos + 2] = struct.pack(
+        "<H", long_name_offset
+    )
+    extension += long_name
+    extension += struct.pack("<H", first_extension_offset)
+    extension[0:2] = struct.pack("<H", len(extension))
+    body += extension
+
+    total = 2 + len(body)
+    if total > 0xFFFF:
+        return b""
+    return struct.pack("<H", total) + bytes(body)
+
+
+def _target_id_list(target_path: str, *, is_directory: bool) -> bytes:
+    """Build a LinkTargetIDList for local drive paths, or ``b""``."""
+    match = re.match(r"^([A-Za-z]):[\\/](.*)$", target_path, re.DOTALL)
+    if not match:
+        return b""
+    drive_letter = match.group(1).upper()
+    components = [part for part in re.split(r"[\\/]+", match.group(2)) if part]
+    items = [_ROOT_ITEM_MY_COMPUTER, _drive_shell_item(drive_letter)]
+    for index, component in enumerate(components):
+        component_is_directory = index < len(components) - 1 or is_directory
+        item = _file_entry_shell_item(component, is_directory=component_is_directory)
+        if not item:
+            return b""
+        items.append(item)
+    id_list = b"".join(items) + b"\x00\x00"
+    if len(id_list) > 0xFFFF:
+        return b""
+    return id_list
+
+
 def build_lnk_bytes(target_path: str, *, is_directory: bool = True) -> bytes:
     """Build a minimal ``[MS-SHLLINK]`` ``.lnk`` file pointing at *target_path*."""
     if not target_path or "\x00" in target_path:
@@ -120,6 +218,9 @@ def build_lnk_bytes(target_path: str, *, is_directory: bool = True) -> bytes:
         string_data = struct.pack("<H", working_units) + working_bytes
     else:
         string_data = b""
+    id_list = _target_id_list(target_path, is_directory=is_directory)
+    if id_list:
+        flags |= _LINK_FLAG_HAS_LINK_TARGET_ID_LIST
 
     file_attributes = 0x10 if is_directory else 0x20
     header = struct.pack(
@@ -172,7 +273,8 @@ def build_lnk_bytes(target_path: str, *, is_directory: bool = True) -> bytes:
         + unicode_path
         + unicode_suffix
     )
-    return header + link_info + string_data + _TERMINAL_BLOCK
+    id_list_data = struct.pack("<H", len(id_list)) + id_list if id_list else b""
+    return header + id_list_data + link_info + string_data + _TERMINAL_BLOCK
 
 
 def _read_c_string(data: bytes, start: int, end: int, encoding: str, label: str) -> str:
@@ -211,6 +313,13 @@ def read_lnk_target(path: Path) -> str:
         raise ValueError("Shell Link has no LinkInfo")
 
     info_start = _LINK_HEADER_SIZE
+    if flags & _LINK_FLAG_HAS_LINK_TARGET_ID_LIST:
+        if len(data) < info_start + 2:
+            raise ValueError("LinkTargetIDList is truncated")
+        id_list_size = struct.unpack_from("<H", data, info_start)[0]
+        info_start += 2 + id_list_size
+        if info_start > len(data):
+            raise ValueError("LinkTargetIDList extends past the end of the file")
     if len(data) < info_start + 4:
         raise ValueError("LinkInfo is truncated")
     link_info_size = struct.unpack_from("<I", data, info_start)[0]
@@ -250,32 +359,49 @@ def read_lnk_target(path: Path) -> str:
             if offset < link_info_header_size or offset >= link_info_size:
                 raise ValueError(f"{label} offset is outside the LinkInfo structure")
         if unicode_offset:
-            return _read_utf16_string(
+            base_path = _read_utf16_string(
                 data,
                 info_start + unicode_offset,
                 info_end,
                 "LocalBasePathUnicode",
             )
+            suffix = ""
+            if unicode_suffix_offset:
+                suffix = _read_utf16_string(
+                    data,
+                    info_start + unicode_suffix_offset,
+                    info_end,
+                    "CommonPathSuffixUnicode",
+                )
+            return base_path + suffix
 
     if not local_base_path_offset:
         raise ValueError("LinkInfo has no local base path")
     encoding = "mbcs" if sys.platform == "win32" else "cp1252"
+
+    def read_paths(enc: str) -> str:
+        base_path = _read_c_string(
+            data,
+            info_start + local_base_path_offset,
+            info_end,
+            enc,
+            "LocalBasePath",
+        )
+        suffix = ""
+        if common_path_suffix_offset:
+            suffix = _read_c_string(
+                data,
+                info_start + common_path_suffix_offset,
+                info_end,
+                enc,
+                "CommonPathSuffix",
+            )
+        return base_path + suffix
+
     try:
-        return _read_c_string(
-            data,
-            info_start + local_base_path_offset,
-            info_end,
-            encoding,
-            "LocalBasePath",
-        )
+        return read_paths(encoding)
     except LookupError:
-        return _read_c_string(
-            data,
-            info_start + local_base_path_offset,
-            info_end,
-            "cp1252",
-            "LocalBasePath",
-        )
+        return read_paths("cp1252")
 
 
 def _try_create_windows_shortcuts(items: list[tuple[Path, Path]]) -> bool:

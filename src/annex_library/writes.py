@@ -28,7 +28,14 @@ from .catalog import (
 )
 from .index import lookup_by_path
 from .metadata_extract import extract_metadata
-from .normalize import clean_tags, normalize_doi, parse_iso_date, validate_tag_syntax
+from .normalize import (
+    clean_tag,
+    clean_tags,
+    normalize_doi,
+    normalize_tag,
+    parse_iso_date,
+    validate_tag_syntax,
+)
 from .refresh import IndexManager
 from .spec import CatalogSpec, SpecError, load_spec
 from .validation import (
@@ -672,7 +679,7 @@ def _resolve_edit_target(
         raise WriteError("invalid_argument", "Expected a Library-relative record path or entry_id")
 
     if "/" in cleaned:
-        scope = catalog_scope(cleaned)
+        scope = catalog_scope(cleaned, spec=spec)
         if not scope:
             raise WriteError("invalid_argument", "Expected a Library-relative catalog record path")
         collection = parts[0]
@@ -808,3 +815,505 @@ def _prepare_edit(
         "metadata_path": meta_path,
     }
     return WritePlan(locator, {meta_path: render_metadata(updated)} if updated != fields else {})
+
+
+def _git_blob_sha(data: bytes) -> str:
+    return hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+
+
+def _clean_tag_argument(values: list[str] | None, *, name: str) -> list[str] | None:
+    if values is None:
+        return None
+    if not isinstance(values, list):
+        raise WriteError("invalid_argument", f"{name} must be a list of tags", field=name)
+    for value in values:
+        reason = validate_tag_syntax(value)
+        if reason is not None:
+            raise WriteError(
+                "invalid_argument", f"invalid tag {value!r}: {reason}", field=name
+            )
+    return clean_tags(values)
+
+
+def _apply_tag_mutation(
+    current: list,
+    *,
+    add: list[str] | None,
+    remove_norms: set[str],
+    set_tags: list[str] | None,
+    clear: bool,
+) -> list:
+    if clear:
+        return []
+    if set_tags is not None:
+        return list(set_tags)
+    remaining: list[object] = []
+    for item in current:
+        if isinstance(item, str) and normalize_tag(item) in remove_norms:
+            continue
+        remaining.append(item)
+    if add:
+        remaining.extend(add)
+    if all(
+        isinstance(item, str) and validate_tag_syntax(item) is None
+        for item in remaining
+    ):
+        return clean_tags(remaining)
+    return remaining
+
+
+def _rewrite_rename_tags(
+    current: list,
+    *,
+    from_norm: str,
+    from_depth: int,
+    clean_to: str,
+) -> list:
+    prefix = from_norm + "/"
+    rewritten: list[object] = []
+    for raw in current:
+        if isinstance(raw, str) and validate_tag_syntax(raw) is None:
+            cleaned = clean_tag(raw)
+            norm = normalize_tag(cleaned)
+            if norm == from_norm:
+                rewritten.append(clean_to)
+            elif norm.startswith(prefix):
+                remainder = cleaned.split("/")[from_depth:]
+                rewritten.append("/".join([clean_to, *remainder]))
+            else:
+                rewritten.append(cleaned)
+        else:
+            rewritten.append(raw)
+    if all(
+        isinstance(item, str) and validate_tag_syntax(item) is None
+        for item in rewritten
+    ):
+        return clean_tags(rewritten)
+    return rewritten
+
+
+def _entry_id_for_target(
+    manager: IndexManager,
+    root: Path,
+    *,
+    collection: str,
+    bundle: str,
+    meta_path: str,
+    summary_path: str,
+    data: bytes,
+    fields: dict,
+    spec: CatalogSpec,
+) -> str:
+    with manager.index.reading():
+        record = lookup_by_path(manager.index, meta_path)
+    if record is not None:
+        return record["entry_id"]
+    summary_file = root / summary_path
+    summary_bytes = b""
+    if summary_file.is_file() and not summary_file.is_symlink():
+        try:
+            summary_bytes = summary_file.read_bytes()
+        except OSError:
+            summary_bytes = b""
+    entries = Scanner(root, spec=spec).scan(
+        {meta_path: data, summary_path: summary_bytes}
+    ).entries
+    entry = next(
+        (
+            item
+            for item in entries
+            if (item.extra.get("metadata_path") or f"{item.bundle}/{METADATA_FILE}")
+            == meta_path
+        ),
+        None,
+    )
+    if entry is not None:
+        return entry.entry_id
+    col_spec = spec.collection(collection)
+    if col_spec is not None:
+        try:
+            rendered = col_spec.render_entry_id(fields)
+        except ValueError:
+            rendered = ""
+        if rendered:
+            return rendered
+    return bundle.split("/", 1)[-1] if "/" in bundle else bundle
+
+
+def tag_records(
+    manager: IndexManager,
+    *,
+    paths: list[str] | None = None,
+    add: list[str] | None = None,
+    remove: list[str] | None = None,
+    set_tags: list[str] | None = None,
+    clear: bool = False,
+    revision: str | None = None,
+    rename_from: str | None = None,
+    rename_to: str | None = None,
+    request_id: str | None = None,
+) -> dict:
+    """Add, remove, replace, clear or globally rename hierarchical tags."""
+    if rename_from is not None or rename_to is not None:
+        if rename_from is None or rename_to is None:
+            raise WriteError(
+                "invalid_argument", "rename_from and rename_to must both be provided"
+            )
+        if (
+            paths is not None
+            or add is not None
+            or remove is not None
+            or set_tags is not None
+            or clear
+            or revision is not None
+        ):
+            raise WriteError(
+                "invalid_argument",
+                "Global rename cannot be combined with paths, add, remove, "
+                "set_tags, clear, or revision",
+            )
+        reason = validate_tag_syntax(rename_from)
+        if reason is not None:
+            raise WriteError(
+                "invalid_argument",
+                f"invalid tag {rename_from!r}: {reason}",
+                field="rename_from",
+            )
+        reason = validate_tag_syntax(rename_to)
+        if reason is not None:
+            raise WriteError(
+                "invalid_argument",
+                f"invalid tag {rename_to!r}: {reason}",
+                field="rename_to",
+            )
+        clean_from = clean_tag(rename_from)
+        clean_to = clean_tag(rename_to)
+        if clean_from == clean_to:
+            raise WriteError(
+                "invalid_argument", "rename_from and rename_to must differ"
+            )
+        try:
+            spec = load_spec(manager.index.library_root)
+        except SpecError as exc:
+            raise WriteError("invalid_config", str(exc)) from exc
+
+        manager.ensure_fresh()
+        with manager.index.reading() as conn:
+            rows = conn.execute(
+                "SELECT entry_id, collection, bundle, record_path, tags_json, extra_json "
+                "FROM entries"
+            ).fetchall()
+        from_norm = normalize_tag(clean_from)
+        prefix = from_norm + "/"
+        matched = []
+        for row in rows:
+            try:
+                tags = json.loads(row["tags_json"])
+            except (TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(tags, list):
+                continue
+            if any(
+                isinstance(tag, str)
+                and validate_tag_syntax(tag) is None
+                and (
+                    normalize_tag(tag) == from_norm
+                    or normalize_tag(tag).startswith(prefix)
+                )
+                for tag in tags
+            ):
+                matched.append(row)
+        disabled = sorted(
+            {
+                row["collection"]
+                for row in matched
+                if not spec.enabled(row["collection"])
+            }
+        )
+        if disabled:
+            collection = disabled[0]
+            raise WriteError(
+                "collection_disabled",
+                f"Collection {collection} is not enabled by config.json",
+                collection=collection,
+            )
+        targets = []
+        for row in matched:
+            try:
+                extra = json.loads(row["extra_json"]) if row["extra_json"] else {}
+            except (TypeError, json.JSONDecodeError):
+                extra = {}
+            meta_path = (
+                extra.get("metadata_path") if isinstance(extra, dict) else None
+            ) or f"{row['bundle']}/{METADATA_FILE}"
+            targets.append({"entry_id": row["entry_id"], "meta_path": meta_path})
+        from_depth = len(clean_from.split("/"))
+
+        def prepare(root: Path) -> WritePlan:
+            updated_items: list[dict] = []
+            unchanged_items: list[str] = []
+            records: dict[str, bytes] = {}
+            for target in targets:
+                meta_path = target["meta_path"]
+                source = _ensure_safe(root, meta_path)
+                if source.is_symlink() or not source.is_file():
+                    raise WriteError(
+                        "conflict",
+                        "The selected record moved or was removed",
+                        path=meta_path,
+                    )
+                data = source.read_bytes()
+                _clean_path(root, meta_path)
+                try:
+                    fields = json.loads(data.decode("utf-8"))
+                except (UnicodeError, json.JSONDecodeError) as exc:
+                    raise WriteError(
+                        "validation_failed",
+                        f"Record must contain valid UTF-8 JSON: {exc}",
+                        path=meta_path,
+                    ) from exc
+                if not isinstance(fields, dict):
+                    raise WriteError(
+                        "validation_failed",
+                        "metadata.json must be a JSON object",
+                        path=meta_path,
+                    )
+                tags_before = fields.get("tags")
+                current_tags = tags_before if isinstance(tags_before, list) else []
+                new_tags = _rewrite_rename_tags(
+                    current_tags,
+                    from_norm=from_norm,
+                    from_depth=from_depth,
+                    clean_to=clean_to,
+                )
+                updated = {**fields, "tags": new_tags}
+                if updated != fields:
+                    new_bytes = render_metadata(updated)
+                    records[meta_path] = new_bytes
+                    updated_items.append(
+                        {
+                            "entry_id": target["entry_id"],
+                            "metadata_path": meta_path,
+                            "revision": _git_blob_sha(new_bytes),
+                            "tags_before": tags_before,
+                            "tags_after": new_tags,
+                        }
+                    )
+                else:
+                    unchanged_items.append(target["entry_id"])
+            locator = {
+                "operation": "rename",
+                "updated": updated_items,
+                "unchanged": unchanged_items,
+                "summary": {
+                    "matched": len(targets),
+                    "updated": len(updated_items),
+                    "unchanged": len(unchanged_items),
+                },
+            }
+            return WritePlan(locator, records)
+
+        payload = {
+            "mode": "rename",
+            "rename_from": clean_from,
+            "rename_to": clean_to,
+        }
+        return execute_write(manager, "tag", request_id, payload, prepare)
+
+    if not isinstance(paths, list) or not paths or not all(
+        isinstance(path, str) and path.strip() for path in paths
+    ):
+        raise WriteError(
+            "invalid_argument",
+            "paths must be a non-empty list of record paths or entry_ids",
+        )
+
+    cleaned_add = _clean_tag_argument(add, name="add")
+    cleaned_remove = _clean_tag_argument(remove, name="remove")
+    cleaned_set = _clean_tag_argument(set_tags, name="set_tags")
+    if set_tags is not None and (
+        add is not None or remove is not None or clear
+    ):
+        raise WriteError(
+            "invalid_argument",
+            "set_tags cannot be combined with add, remove, or clear",
+        )
+    if clear and (
+        add is not None or remove is not None or set_tags is not None
+    ):
+        raise WriteError(
+            "invalid_argument",
+            "clear cannot be combined with add, remove, or set_tags",
+        )
+    if not (
+        (cleaned_add is not None and len(cleaned_add) > 0)
+        or (cleaned_remove is not None and len(cleaned_remove) > 0)
+        or cleaned_set is not None
+        or clear
+    ):
+        raise WriteError(
+            "invalid_argument",
+            "At least one of add, remove, set_tags, or clear is required",
+        )
+    if cleaned_add and cleaned_remove:
+        overlap = {normalize_tag(tag) for tag in cleaned_add} & {
+            normalize_tag(tag) for tag in cleaned_remove
+        }
+        if overlap:
+            raise WriteError(
+                "invalid_argument",
+                "add and remove must not contain the same tag",
+                tags=sorted(overlap),
+            )
+    if revision is not None:
+        if not isinstance(revision, str) or not re.fullmatch(
+            r"[0-9a-f]{40}", revision
+        ):
+            raise WriteError(
+                "invalid_argument", "Expected the content revision returned by search"
+            )
+        if len(paths) != 1:
+            raise WriteError(
+                "invalid_argument",
+                "revision can only be used when updating a single entry",
+            )
+    try:
+        spec = load_spec(manager.index.library_root)
+    except SpecError as exc:
+        raise WriteError("invalid_config", str(exc)) from exc
+
+    normalized_paths = [path.strip().rstrip("/") for path in paths]
+    targets: list[tuple[str, str, str, str]] = []
+    seen_meta: set[str] = set()
+    for path in normalized_paths:
+        collection, bundle, meta_path, summary_path = _resolve_edit_target(
+            manager, path, spec=spec
+        )
+        if meta_path in seen_meta:
+            continue
+        seen_meta.add(meta_path)
+        targets.append((collection, bundle, meta_path, summary_path))
+    if revision is not None and len(targets) != 1:
+        raise WriteError(
+            "invalid_argument",
+            "revision can only be used when updating a single entry",
+        )
+
+    remove_norms = {normalize_tag(tag) for tag in cleaned_remove or []}
+    payload = {
+        "mode": "update",
+        "paths": normalized_paths,
+        "meta_paths": [target[2] for target in targets],
+        "add": cleaned_add,
+        "remove": cleaned_remove,
+        "set_tags": cleaned_set,
+        "clear": bool(clear),
+        "revision": revision,
+    }
+
+    def prepare(root: Path) -> WritePlan:
+        updated_items: list[dict] = []
+        unchanged_items: list[str] = []
+        records: dict[str, bytes] = {}
+        for collection, bundle, meta_path, summary_path in targets:
+            source = _ensure_safe(root, meta_path)
+            if source.is_symlink() or not source.is_file():
+                raise WriteError(
+                    "conflict",
+                    "The selected record moved or was removed",
+                    path=meta_path,
+                )
+            data = source.read_bytes()
+            if revision is not None:
+                current_revision = _git_blob_sha(data)
+                if revision != current_revision:
+                    raise WriteError(
+                        "conflict",
+                        "The record changed since search",
+                        path=meta_path,
+                        revision=current_revision,
+                    )
+            _clean_path(root, meta_path)
+            try:
+                fields = json.loads(data.decode("utf-8"))
+            except (UnicodeError, json.JSONDecodeError) as exc:
+                raise WriteError(
+                    "validation_failed",
+                    f"Record must contain valid UTF-8 JSON: {exc}",
+                    path=meta_path,
+                ) from exc
+            if not isinstance(fields, dict):
+                raise WriteError(
+                    "validation_failed",
+                    "metadata.json must be a JSON object",
+                    path=meta_path,
+                )
+
+            entry_id = _entry_id_for_target(
+                manager,
+                root,
+                collection=collection,
+                bundle=bundle,
+                meta_path=meta_path,
+                summary_path=summary_path,
+                data=data,
+                fields=fields,
+                spec=spec,
+            )
+            tags_before = fields.get("tags")
+            current_tags = tags_before if isinstance(tags_before, list) else []
+            new_tags = _apply_tag_mutation(
+                current_tags,
+                add=cleaned_add,
+                remove_norms=remove_norms,
+                set_tags=cleaned_set,
+                clear=bool(clear),
+            )
+            updated = {**fields, "tags": new_tags}
+            existing = validate_metadata(
+                bundle, collection, fields, spec=spec, metadata_path=meta_path
+            )
+            problems = [
+                problem
+                for problem in validate_metadata(
+                    bundle, collection, updated, spec=spec, metadata_path=meta_path
+                )
+                if problem.get("severity") == "error"
+                and (
+                    problem not in existing
+                    or problem["rule"].rsplit(".", 1)[-1] == "tags"
+                )
+            ]
+            if problems:
+                raise WriteError(
+                    "validation_failed",
+                    "Record metadata failed validation",
+                    diagnostics=problems,
+                )
+            if updated != fields:
+                new_bytes = render_metadata(updated)
+                records[meta_path] = new_bytes
+                updated_items.append(
+                    {
+                        "entry_id": entry_id,
+                        "metadata_path": meta_path,
+                        "revision": _git_blob_sha(new_bytes),
+                        "tags_before": tags_before,
+                        "tags_after": new_tags,
+                    }
+                )
+            else:
+                unchanged_items.append(entry_id)
+        locator = {
+            "operation": "update",
+            "updated": updated_items,
+            "unchanged": unchanged_items,
+            "summary": {
+                "matched": len(targets),
+                "updated": len(updated_items),
+                "unchanged": len(unchanged_items),
+            },
+        }
+        return WritePlan(locator, records)
+
+    return execute_write(manager, "tag", request_id, payload, prepare)

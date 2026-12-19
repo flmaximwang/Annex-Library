@@ -72,6 +72,7 @@ EXPECTED_VERSION = "0.5.0"
 EXPECTED_TOOLS = {
     "annex-lib-search",
     "annex-lib-tags",
+    "annex-lib-tag",
     "annex-lib-attachments",
     "annex-lib-check",
     "annex-lib-save",

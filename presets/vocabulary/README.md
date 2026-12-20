@@ -8,6 +8,7 @@ Schema-2 presets for a multilingual vocabulary Annex Library organized by langua
 | `Chinese.json` | `Chinese` | `Chinese/<id>/` | `ZH-<id>` | `slug` → `id` (`allow_explicit: true`) | `vocabulary` |
 | `Japanese.json` | `Japanese` | `Japanese/<id>/` | `JA-<id>` | `slug` → `id` (`allow_explicit: true`) | `vocabulary` |
 | `Other.json` | `Other` | `Other/<id>/` | `OTH-<id>` | `slug` → `id` (`allow_explicit: true`) | `vocabulary` |
+| `Etymology.json` | `Etymology` | `Etymology/<id>/` | `ETY-<id>` | `slug` → `id` (`allow_explicit: true`) | `etymology` |
 
 All four presets share the same top-level `"format"` rules:
 

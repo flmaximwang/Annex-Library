@@ -99,7 +99,7 @@ def test_cheatsheet_presets_share_format_and_merge_cleanly() -> None:
 PRESET_BUNDLES = {
     "catalog": {"Vendors", "Products", "Services"},
     "roster": {"People", "Institutions", "Organizations"},
-    "vocabulary": {"English", "Chinese", "Japanese", "Other"},
+    "vocabulary": {"English", "Chinese", "Japanese", "Other", "Etymology"},
     "biota": {
         "Animals",
         "Plants",

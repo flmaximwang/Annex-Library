@@ -134,6 +134,12 @@ PRESET_BUNDLES = {
         "Complexes",
         "Pathways",
     },
+    "benchbook": {
+        "Devices",
+        "Consumables",
+        "Runbooks",
+        "References",
+    },
 }
 
 

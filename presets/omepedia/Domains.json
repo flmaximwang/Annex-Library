@@ -1,0 +1,31 @@
+{
+  "schema": 2,
+  "format": {
+    "id": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "stage": "^(draft|library|deprecated|archived)$",
+    "element_type": "^(gene|operon|promoter|rbs|terminator|recombination-site|resistance-gene|ncrna|regulatory-element|other)$",
+    "part_type": "^(domain|fold|motif|tag|linker|signal-peptide|other)$",
+    "captured": "YYYY-MM-dd",
+    "verified": "YYYY-MM-dd"
+  },
+  "collections": {
+    "Domains": {
+      "bundle": "{id}",
+      "entry_id": "DOM-{id}",
+      "auto_id": {
+        "template": "slug",
+        "field": "id",
+        "allow_explicit": true
+      },
+      "assets_dir": "assets",
+      "kind": "domain",
+      "required": [
+        "id",
+        "title",
+        "captured",
+        "stage",
+        "tags"
+      ]
+    }
+  }
+}

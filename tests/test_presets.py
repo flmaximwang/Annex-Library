@@ -124,6 +124,13 @@ PRESET_BUNDLES = {
         "Substances",
         "Reactions",
     },
+    "omepedia": {
+        "Genes",
+        "Plasmids",
+        "Domains",
+        "Proteins",
+        "Complexes",
+    },
 }
 
 

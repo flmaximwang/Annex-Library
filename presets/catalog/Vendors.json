@@ -1,0 +1,32 @@
+{
+  "schema": 2,
+  "format": {
+    "vendor": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "id": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "stage": "^(draft|library|deprecated|archived)$",
+    "category": "^(reagent|consumable|instrument|equipment|software|cloud|service|hardware|electronics|other)$",
+    "captured": "YYYY-MM-dd",
+    "verified": "YYYY-MM-dd",
+    "quoted": "YYYY-MM-dd"
+  },
+  "collections": {
+    "Vendors": {
+      "bundle": "{vendor}",
+      "entry_id": "V-{vendor}",
+      "auto_id": {
+        "template": "slug",
+        "field": "vendor",
+        "allow_explicit": true
+      },
+      "assets_dir": "assets",
+      "kind": "vendor",
+      "required": [
+        "vendor",
+        "title",
+        "captured",
+        "stage",
+        "tags"
+      ]
+    }
+  }
+}

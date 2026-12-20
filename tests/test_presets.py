@@ -94,3 +94,38 @@ def test_cheatsheet_presets_share_format_and_merge_cleanly() -> None:
     spec = parse_spec(json.dumps(merged), source="file")
     assert spec.schema == 2
     assert set(spec.collections) == {"Software", "Runbooks", "References"}
+
+
+PRESET_BUNDLES = {
+    "catalog": {"Vendors", "Products", "Services"},
+    "roster": {"People", "Institutions", "Organizations"},
+}
+
+
+@pytest.mark.parametrize(
+    ("bundle", "expected"),
+    list(PRESET_BUNDLES.items()),
+    ids=list(PRESET_BUNDLES),
+)
+def test_preset_bundle_is_valid_and_merges_cleanly(bundle: str, expected: set[str]) -> None:
+    paths = sorted((PRESETS / bundle).glob("*.json"))
+    assert {path.stem for path in paths} == expected
+    docs = []
+    for path in paths:
+        spec = parsed(path)
+        assert spec.schema == 2
+        assert spec.source == "file"
+        assert spec.path == path
+        assert list(spec.collections) == [path.stem]
+        assert spec.enabled(path.stem)
+        docs.append(json.loads(path.read_text(encoding="utf-8")))
+    assert all(doc["schema"] == 2 for doc in docs)
+    assert all(doc["format"] == docs[0]["format"] for doc in docs)
+    merged = {
+        "schema": docs[0]["schema"],
+        "format": docs[0]["format"],
+        "collections": {name: col for doc in docs for name, col in doc["collections"].items()},
+    }
+    spec = parse_spec(json.dumps(merged), source="file")
+    assert spec.schema == 2
+    assert set(spec.collections) == expected

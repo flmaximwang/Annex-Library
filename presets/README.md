@@ -41,4 +41,12 @@ For a checkout that accepts all seven built-in collections, copy `config.example
 
 [`presets/cheatsheet/`](cheatsheet/README.md) provides a ready-to-merge schema-2 preset bundle for operations and software manuals (`Software.json`, `Runbooks.json`, and `References.json`), validated by `tests/test_presets.py`.
 
+## Catalog bundle
+
+[`presets/catalog/`](catalog/README.md) provides a ready-to-merge schema-2 preset bundle for vendor, product, and service catalogs (`Vendors.json`, `Products.json`, and `Services.json`), validated by `tests/test_presets.py`.
+
+## Roster bundle
+
+[`presets/roster/`](roster/README.md) provides a ready-to-merge schema-2 preset bundle for people, institutions, and organizations (`People.json`, `Institutions.json`, and `Organizations.json`), validated by `tests/test_presets.py`.
+
 See [`docs/CATALOG-CONFIG.md`](../docs/CATALOG-CONFIG.md) for the keys, format rules, templates, and error behavior, and [`migration/config/1-to-2/README.md`](../migration/config/1-to-2/README.md) when upgrading a schema-1 config.

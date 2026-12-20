@@ -1,0 +1,33 @@
+{
+  "schema": 2,
+  "format": {
+    "id": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "stage": "^(draft|library|deprecated|archived)$",
+    "element_type": "^(promoter|enhancer|silencer|insulator|operator|rbs|terminator|ori|recombination-site|rna-element|regulatory-element|other)$",
+    "gene_type": "^(gene|operon|ncrna|resistance-gene|other)$",
+    "part_type": "^(domain|fold|motif|tag|linker|signal-peptide|other)$",
+    "pathway_type": "^(signaling|metabolic|regulatory|transport|developmental|other)$",
+    "captured": "YYYY-MM-dd",
+    "verified": "YYYY-MM-dd"
+  },
+  "collections": {
+    "Elements": {
+      "bundle": "{id}",
+      "entry_id": "ELE-{id}",
+      "auto_id": {
+        "template": "slug",
+        "field": "id",
+        "allow_explicit": true
+      },
+      "assets_dir": "assets",
+      "kind": "element",
+      "required": [
+        "id",
+        "title",
+        "captured",
+        "stage",
+        "tags"
+      ]
+    }
+  }
+}

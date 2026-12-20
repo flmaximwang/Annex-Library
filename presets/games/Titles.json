@@ -1,0 +1,32 @@
+{
+  "schema": 2,
+  "format": {
+    "game": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "id": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "stage": "^(draft|library|deprecated|archived)$",
+    "genre": "^(board|chess|video|card|trpg|puzzle|party|other)$",
+    "difficulty": "^(beginner|intermediate|advanced|master)$",
+    "captured": "YYYY-MM-dd",
+    "verified": "YYYY-MM-dd"
+  },
+  "collections": {
+    "Titles": {
+      "bundle": "{game}",
+      "entry_id": "GM-{game}",
+      "auto_id": {
+        "template": "slug",
+        "field": "game",
+        "allow_explicit": true
+      },
+      "assets_dir": "assets",
+      "kind": "game-title",
+      "required": [
+        "game",
+        "title",
+        "captured",
+        "stage",
+        "tags"
+      ]
+    }
+  }
+}

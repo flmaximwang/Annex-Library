@@ -1,0 +1,33 @@
+{
+  "schema": 2,
+  "format": {
+    "game": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "id": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "stage": "^(draft|library|deprecated|archived)$",
+    "genre": "^(board|chess|video|card|trpg|puzzle|party|other)$",
+    "difficulty": "^(beginner|intermediate|advanced|master)$",
+    "captured": "YYYY-MM-dd",
+    "verified": "YYYY-MM-dd"
+  },
+  "collections": {
+    "Guides": {
+      "bundle": "{game}/{id}",
+      "entry_id": "GD-{game}_{id}",
+      "auto_id": {
+        "template": "slug",
+        "field": "id",
+        "allow_explicit": true
+      },
+      "assets_dir": "assets",
+      "kind": "game-guide",
+      "required": [
+        "game",
+        "id",
+        "title",
+        "captured",
+        "stage",
+        "tags"
+      ]
+    }
+  }
+}

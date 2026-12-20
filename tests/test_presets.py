@@ -112,6 +112,18 @@ PRESET_BUNDLES = {
         "CellLines",
         "References",
     },
+    "games": {
+        "Titles",
+        "Rules",
+        "Patterns",
+        "Guides",
+        "Paths",
+        "References",
+    },
+    "chemicals": {
+        "Substances",
+        "Reactions",
+    },
 }
 
 

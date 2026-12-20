@@ -100,6 +100,16 @@ PRESET_BUNDLES = {
     "catalog": {"Vendors", "Products", "Services"},
     "roster": {"People", "Institutions", "Organizations"},
     "vocabulary": {"English", "Chinese", "Japanese", "Other"},
+    "biota": {
+        "Animals",
+        "Plants",
+        "Fungi",
+        "Bacteria",
+        "Archaea",
+        "Protists",
+        "Viruses",
+        "References",
+    },
 }
 
 

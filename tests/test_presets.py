@@ -109,6 +109,7 @@ PRESET_BUNDLES = {
         "Archaea",
         "Protists",
         "Viruses",
+        "CellLines",
         "References",
     },
 }

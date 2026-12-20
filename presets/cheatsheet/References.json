@@ -1,0 +1,42 @@
+{
+  "schema": 2,
+  "format": {
+    "id": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "software": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "topic": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "stage": "^(draft|library|deprecated|archived)$",
+    "type": "^(cheatsheet|guide|runbook|troubleshoot|config|reference)$",
+    "published": "YYYY-MM-dd",
+    "captured": "YYYY-MM-dd",
+    "verified": "YYYY-MM-dd"
+  },
+  "collections": {
+    "References": {
+      "bundle": "{id}",
+      "entry_id": "REF-{id}",
+      "auto_id": "utc_timestamp",
+      "assets_dir": "assets",
+      "kind": "reference",
+      "required": [
+        "id",
+        "title",
+        "source",
+        "captured",
+        "stage",
+        "tags"
+      ],
+      "format": {
+        "id": [
+          "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+          "^\\d{8}T\\d{6}\\.\\d{6}Z$"
+        ],
+        "published": [
+          "YYYY-MM-dd",
+          "^\\d{4}-(?:0[1-9]|1[0-2])$",
+          "^\\d{4}$",
+          "^unknown$"
+        ]
+      }
+    }
+  }
+}

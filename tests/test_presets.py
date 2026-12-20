@@ -58,3 +58,39 @@ def test_presets_merge_into_one_config() -> None:
     assert spec.schema == 2
     assert spec.describe()["format"] == EXAMPLE_SPEC.describe()["format"]
     assert spec.describe()["collections"] == EXAMPLE_SPEC.describe()["collections"]
+
+
+CHEATSHEET_PRESETS = PRESETS / "cheatsheet"
+CHEATSHEET_PRESET_PATHS = sorted(CHEATSHEET_PRESETS.glob("*.json"))
+
+
+def test_cheatsheet_presets_cover_expected_collections() -> None:
+    assert {path.stem for path in CHEATSHEET_PRESET_PATHS} == {
+        "References",
+        "Runbooks",
+        "Software",
+    }
+
+
+@pytest.mark.parametrize("path", CHEATSHEET_PRESET_PATHS, ids=lambda path: path.stem)
+def test_cheatsheet_preset_is_a_valid_schema2_single_collection_config(path: Path) -> None:
+    spec = parsed(path)
+    assert spec.schema == 2
+    assert spec.source == "file"
+    assert spec.path == path
+    assert list(spec.collections) == [path.stem]
+    assert spec.enabled(path.stem)
+
+
+def test_cheatsheet_presets_share_format_and_merge_cleanly() -> None:
+    docs = [json.loads(path.read_text(encoding="utf-8")) for path in CHEATSHEET_PRESET_PATHS]
+    assert all(doc["schema"] == 2 for doc in docs)
+    assert all(doc["format"] == docs[0]["format"] for doc in docs)
+    merged = {
+        "schema": docs[0]["schema"],
+        "format": docs[0]["format"],
+        "collections": {name: col for doc in docs for name, col in doc["collections"].items()},
+    }
+    spec = parse_spec(json.dumps(merged), source="file")
+    assert spec.schema == 2
+    assert set(spec.collections) == {"Software", "Runbooks", "References"}

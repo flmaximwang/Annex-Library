@@ -37,4 +37,8 @@ jq -s '{
 
 For a checkout that accepts all seven built-in collections, copy `config.example.json` instead. `tests/test_presets.py` and `tests/test_migration_1_to_2.py` keep every preset in sync with `config.example.json`.
 
+## Cheatsheet / ops manual bundle
+
+[`presets/cheatsheet/`](cheatsheet/README.md) provides a ready-to-merge schema-2 preset bundle for operations and software manuals (`Software.json`, `Runbooks.json`, and `References.json`), validated by `tests/test_presets.py`.
+
 See [`docs/CATALOG-CONFIG.md`](../docs/CATALOG-CONFIG.md) for the keys, format rules, templates, and error behavior, and [`migration/config/1-to-2/README.md`](../migration/config/1-to-2/README.md) when upgrading a schema-1 config.

@@ -1,0 +1,29 @@
+{
+  "schema": 2,
+  "format": {
+    "id": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "software": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "topic": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "stage": "^(draft|library|deprecated|archived)$",
+    "type": "^(cheatsheet|guide|runbook|troubleshoot|config|reference)$",
+    "published": "YYYY-MM-dd",
+    "captured": "YYYY-MM-dd",
+    "verified": "YYYY-MM-dd"
+  },
+  "collections": {
+    "Runbooks": {
+      "bundle": "{id}",
+      "entry_id": "RB-{id}",
+      "auto_id": "slug",
+      "assets_dir": "assets",
+      "kind": "runbook",
+      "required": [
+        "id",
+        "title",
+        "captured",
+        "stage",
+        "tags"
+      ]
+    }
+  }
+}

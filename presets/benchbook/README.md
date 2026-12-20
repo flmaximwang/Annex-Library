@@ -1,6 +1,6 @@
 # Benchbook Presets
 
-Schema-2 presets for a physical device, lab instrument & benchtop equipment operation Annex Library:
+Schema-2 presets for a physical device, lab instrument, labware & consumable operation Annex Library:
 
 | File | Collection | Bundle layout | `entry_id` | `kind` |
 | --- | --- | --- | --- | --- |
@@ -13,4 +13,4 @@ All `id` / `device` / `item` / `topic` values use lowercase ASCII kebab-case (`^
 
 ## Scope
 
-Benchbook holds operational manuals, startup/shutdown SOPs, maintenance, calibration, booking workflows, and hardware compatibility notes for physical instruments, lab equipment, probes, and hardware peripherals. Software/CLI/server operations stay in `Cheatsheet`, while vendor/product/procurement specs stay in `Catalog`.
+Benchbook holds operational manuals, startup/shutdown SOPs, specs, maintenance, calibration, booking workflows, and compatibility notes for physical instruments, lab equipment, labware/vessels (vials, tubes, plates, flasks), probes, commercial reagent kits, and hardware peripherals. Software/CLI/server operations stay in `Cheatsheet`, practical craft/experimental procedures stay in `Craft`, and vendor/product/procurement specs stay in `Catalog`.

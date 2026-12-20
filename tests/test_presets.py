@@ -141,6 +141,12 @@ PRESET_BUNDLES = {
         "Runbooks",
         "References",
     },
+    "craft": {
+        "Protocols",
+        "Recipes",
+        "Techniques",
+        "References",
+    },
 }
 
 

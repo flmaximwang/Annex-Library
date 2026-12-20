@@ -1,0 +1,30 @@
+{
+  "schema": 2,
+  "format": {
+    "id": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "stage": "^(draft|library|deprecated|archived)$",
+    "validation": "^(documented|reproduced|adapted|deprecated)$",
+    "captured": "YYYY-MM-dd",
+    "verified": "YYYY-MM-dd"
+  },
+  "collections": {
+    "References": {
+      "bundle": "{id}",
+      "entry_id": "REF-{id}",
+      "auto_id": {
+        "template": "slug",
+        "field": "id",
+        "allow_explicit": true
+      },
+      "assets_dir": "assets",
+      "kind": "reference",
+      "required": [
+        "id",
+        "title",
+        "captured",
+        "stage",
+        "tags"
+      ]
+    }
+  }
+}

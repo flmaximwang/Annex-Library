@@ -4,14 +4,81 @@ All notable changes to Annex Library are recorded here. Versions follow
 [Semantic Versioning](https://semver.org/): the public surface is the MCP tool
 set and the `annex-lib` command surface, with their arguments and result shapes.
 
-## [0.5.0] - 2026-12-16
+## [0.5.0] - 2026-12-20
 
-`annex-library-mcp` can now run as a persistent Streamable HTTP service with
-Bearer token authentication, health and status endpoints, and copy-paste
-deployment recipes for macOS `launchd` and Linux `systemd`.
+Annex Library moves to **config schema 2** (removing the built-in collection
+whitelist and default fallback in favor of explicit, pluggable collections,
+`auto_id` templates, and generic metadata field filtering), adds a persistent
+Streamable HTTP MCP server, hierarchical tag browsing and atomic tag writes,
+CLI search export, `annex-lib rebuild`, per-library isolated index caches, and
+Windows portability fixes.
+
+### Breaking Changes
+
+- **Mandatory schema-2 `config.json` (no `DEFAULT_CONFIG` fallback).** Every
+  Library checkout must carry a root `config.json` with `"schema": 2`. Missing
+  files raise `SpecError` / `invalid_config`, and `"schema": 1` is rejected
+  loudly with a pointer to `migration/config/1-to-2/`.
+- **Explicit `metadata.collection` on `save`.** `annex-lib-save` / `annex-lib save`
+  now requires `metadata.collection` instead of inferring collections from
+  identifiers or `body`.
+- **Unconfigured directories ignored by `check`.** `annex-lib check` no longer
+  emits `collection.disabled` warnings for top-level directories omitted from
+  `config.json`; write operations (`save`, `edit`, `tag`) targeting an
+  unconfigured collection still fail with `collection_disabled`.
+- **Caller-supplied IDs follow `auto_id.allow_explicit`.** Removed the global
+  ban on passing `id` during `save`; `allow_explicit` defaults to `true` and can
+  be set to `false` per collection.
+- **SQLite index bumped to schema version 4.** Existing v3 index caches rebuild
+  automatically on first access.
 
 ### Added
 
+- **Arbitrary collections & explicit schema-2 keys.** `spec.py` accepts any safe
+  single-segment directory name (rejecting path separators, hidden names,
+  `config.json`, and case-insensitive duplicates). Collections declare optional
+  `classification` (`"doi"` | `"isbn"`), `auto_id`, `assets_dir`, `kind`
+  (nullable), and `case_insensitive` (default `false`).
+- **Pluggable classification handlers (`src/annex_library/classifications/`).**
+  Isolated DOI (`-notes.md` skipping, DOI normalization, Crossref enrichment,
+  canonical `DOI-10.48550_arXiv.` casing) and ISBN (checksum helpers,
+  hyphen-insensitive bundle reuse, OpenLibrary enrichment, `isbn.checksum`,
+  `isbn.collision`) behind `base.py` (which also generalizes 2-level wildcard
+  bundle uniqueness).
+- **`auto_id` template engine (`src/annex_library/auto_id.py`).** Supports
+  shorthand strings or objects (`template`, `field`, `allow_explicit`,
+  `timezone`): named presets (`utc_timestamp`, `iso_timestamp`, `uuid4`,
+  `uuid4_hex`, `uuid7`, `ulid`, `unix_ms`, `unix_s`, `slug`), bare date/time
+  formats (`YYYY-MM-DD`, `YYYYMMDD`, ...), and braced composable templates
+  (`{YYYY-MM-DD}-{uuid4:8}`, `{YYYY-MM-DD}-{seq:3}`, `{software}-{slug:40}`),
+  with pure-stdlib RFC 9562 UUID v7 and Crockford Base32 ULID implementations.
+  Idempotent `request_id` replay hashes the payload before ID generation.
+- **Schema-2 presets & 1-to-2 migration tooling.** Updated
+  `config.example.json` and all 7 `presets/*.json` to schema 2, added the
+  `presets/cheatsheet/` bundle (`Software`, `Runbooks`, `References`), and added
+  standalone `migration/config/1-to-2/migrate.py` (`--dry-run`, `--output`,
+  atomic in-place upgrade) plus `migration/config/1-to-2/README.md`.
+- **Generic metadata field indexing & filtering.** SQLite schema v4 adds
+  `entry_fields(entry_id, field_key, value_norm)` with NFKC + strip + casefold
+  normalization (preserving punctuation) for top-level scalar and list fields
+  (excluding `sources` and nested dicts). All custom top-level metadata fields
+  are preserved in `extra`. Added `annex-lib search --field KEY=VALUE`
+  (repeatable AND), `--fields`, and MCP `fields` filtering.
+- **Hierarchical tags (`annex-lib-tags` & `annex-lib-tag`).** Added tag syntax
+  validation/cleaning (`save`, `edit`, `tag`, `check`), subtree matching by
+  default in `search --tags` (opt out with `--exact-tags` / `exact_tags=true`),
+  `annex-lib-tags` (`tags --fmt tree`), and atomic `annex-lib-tag` batch
+  add/remove/replace/clear and global subtree rename.
+- **CLI search export (`annex-lib search --export DIR`).** CLI-only export of
+  the matched search page as directory symlinks (Unix) or `.lnk` shortcuts
+  (Windows) plus `manifest.json`, with `--sync` / `--overwrite`, `--fetch`, and
+  `--link-mode {auto,symlink,shortcut}`.
+- **CLI `rebuild` subcommand.** `annex-lib rebuild` forces a full rescan and
+  atomic in-place rebuild of the SQLite index and prints index status.
+- **Per-library isolated default index cache.** `default_index_path(library_root)`
+  now hashes the resolved checkout path (`<slug>-<sha256[:12]>.sqlite3`) in the
+  per-user cache directory so multiple local Libraries coexist cleanly without
+  needing explicit `--index`.
 - **Persistent Streamable HTTP transport (`--transport http` /
   `streamable-http`).** The default transport stays `stdio`; `--transport http`
   (alias `streamable-http`) serves one long-lived server on
@@ -81,9 +148,32 @@ deployment recipes for macOS `launchd` and Linux `systemd`.
 - **No hardcoded default Library path.** Removed `DEFAULT_LIBRARY_ROOT`
   (`~/digitalmind/Library`) from `config.py`, `cli.py`, and verification
   scripts; `--library` or `ANNEX_LIBRARY_ROOT` is required (while `annex-lib`
-  still auto-detects the Git root when run inside a Library checkout).
-- `README.md` describes persistent HTTP mode alongside the existing stdio MCP
-  setup.
+  still auto-detects the Git root when run inside a Library checkout containing
+  `config.json`).
+- **Dynamic `edit` immutability.** `edit_record` now derives immutable fields
+  from the collection's `bundle` / `entry_id` template placeholders (plus `DOI`
+  when `classification == "doi"`).
+- **Config-driven catalog scanning, validation, and extraction.** Removed
+  hardcoded `COLLECTIONS`, `VIDEO_COLLECTIONS`, `COLLECTION_KINDS`, and
+  `misc_changed` branches from `catalog.py`, `index.py`, `refresh.py`,
+  `validation.py`, `writes.py`, `metadata_extract.py`, `tools.py`, and `cli.py`;
+  incremental refresh and `extract-metadata` operate strictly from
+  `config.json`.
+- **Windows portability.** Added cross-platform file locks, `%LOCALAPPDATA%`
+  default cache resolution, UTF-8 decoding for Git and remaining subprocess
+  calls, and PowerShell UTF-8 `.lnk` export fallback.
+- `README.md`, `docs/CATALOG-CONFIG.md`, `docs/CATALOG.md`,
+  `docs/PERSISTENT-SERVER.md`, `presets/README.md`, and
+  `skills/annex-library/SKILL.md` updated for v0.5.0 and schema 2.
+
+### Fixed
+
+- Wrapped unsafe rendered bundle path segments in `writes._prepare_save` so
+  malformed template placeholder values return `validation_failed` or
+  `invalid_argument` instead of leaking an uncaught `ValueError`.
+- Allowed nullable object parameters (`--fields`) in CLI argument validation.
+- Mapped `SpecError` during `status`, `rebuild`, `search`, `tags`, and
+  `attachments` cleanly to `invalid_config`.
 
 ## [0.4.0] - 2026-12-10
 

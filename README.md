@@ -59,7 +59,7 @@ python3 -m venv .venv
 | --- | --- | --- |
 | MCP server | `annex-library-mcp` over stdio (default) or persistent Streamable HTTP (`--transport http`) | A long-lived MCP client should expose the tools as part of its own session and you can edit that client's configuration. Stdio keeps one process per client session; persistent HTTP serves one warm server to many sessions and clients. |
 | CLI | `annex-lib <command>` | You are in a shell or a script, or an agent needs one call per process and one JSON document back. It needs no MCP configuration and works at project level. |
-| Skill | [`skills/annex-library/SKILL.md`](skills/annex-library/SKILL.md) | An agent loads skills rather than MCP tools; the skill carries the catalog rules, write contract and retry semantics on top of the CLI. It requires `annex-lib` 0.4.0 or newer. |
+| Skill | [`skills/annex-library/SKILL.md`](skills/annex-library/SKILL.md) | An agent loads skills rather than MCP tools; the skill carries the catalog rules, write contract and retry semantics on top of the CLI. It requires `annex-lib` 0.5.0 or newer. |
 
 The MCP registrations and the CLI parser are generated from the same tool table
 (`src/annex_library/tool_table.py`), so tool names, arguments and descriptions
@@ -89,10 +89,13 @@ with absolute paths on your machine; the executable is in `uv tool dir --bin`
 }
 ```
 
-The server uses stdio by default. Pass `--index /path/to/index.sqlite3` to use a
-separate cache for the checkout. To build the index and inspect its status
+The server uses stdio by default. The SQLite index defaults to a per-library
+cache file (`<slug>-<sha256[:12]>.sqlite3`) in the user cache directory so
+multiple local Libraries never collide; pass `--index /path/to/index.sqlite3`
+only when you need a custom location. To build the index and inspect its status
 without an MCP client, run `annex-library-mcp --library /path/to/Library --status`
-(or `annex-lib status --library /path/to/Library`).
+(or `annex-lib status --library /path/to/Library`; force a full rescan with
+`annex-lib rebuild --library /path/to/Library`).
 
 ### Persistent HTTP mode (avoid per-session startup overhead)
 
@@ -177,9 +180,11 @@ internet. See
 ```sh
 annex-lib --version
 annex-lib status --library /path/to/Library
+annex-lib rebuild --library /path/to/Library
 annex-lib search --library /path/to/Library --title "conductive protein heme"
 annex-lib search --library /path/to/Library --title "conductive protein heme" \
   --fmt table --keys title,collection,published,record_path
+annex-lib search --library /path/to/Library --field software=docker --field stage=library
 annex-lib check --library /path/to/Library --path DOI
 
 # Hierarchical tags: subtree matching by default, exact with --exact-tags
@@ -224,11 +229,14 @@ Errors stay JSON. Object arguments accept inline JSON, `@path/to/file.json` or
 
 ## Catalog configuration
 
-A Library may carry an optional `config.json` at its root. It declares project-level
-field format rules, enabled catalog collections, `bundle` / `entry_id` templates,
-`encode` mappings, and required metadata fields. Without the file the built-in
-rules match [`docs/CATALOG.md`](docs/CATALOG.md); `check`, `save`, `edit` and
-`extract-metadata` read the file on every call and enforce it.
+Every Library must carry a schema-2 `config.json` at its root (there is no
+built-in default fallback; schema 1 is rejected loudly with a migration hint).
+It declares project-level field format rules and any number of enabled
+collections using arbitrary safe directory names, along with each collection's
+`bundle` / `entry_id` templates, `encode` mappings, `required` fields, and
+optional `classification` (`"doi"` | `"isbn"`), `auto_id`, `assets_dir`, `kind`,
+and `case_insensitive` keys. `check`, `save`, `edit`, `tag`, and
+`extract-metadata` read and enforce the file on every call.
 
 To adopt it, copy the example and review the result:
 
@@ -237,32 +245,45 @@ cp config.example.json /path/to/Library/config.json
 annex-lib check --library /path/to/Library
 ```
 
-For a single-format checkout, copy the matching file from
-[`presets/`](presets/) instead (`DOI.json`, `ISBN.json`, `Bilibili.json`, ...).
-Each preset is a complete config that enables one collection and disables the
-others; [`presets/README.md`](presets/README.md) shows how to combine several.
+For a single-collection checkout, copy the matching file from
+[`presets/`](presets/) instead (`DOI.json`, `ISBN.json`, `Bilibili.json`, ...),
+or compose an ops/software manual checkout from
+[`presets/cheatsheet/`](presets/cheatsheet/README.md) (`Software.json`,
+`Runbooks.json`, `References.json`). [`presets/README.md`](presets/README.md)
+shows how to combine presets.
 
-Commit `config.json` with the Library so rule changes are reviewable. A broken
-file is reported as `invalid_config`; it never falls back silently. Disabled
-collections still search, but new saves and edits in them fail with
-`collection_disabled` and `check` warns about their records. The full key
-reference, defaults and a worked example are in
+To upgrade an existing schema-1 checkout, run the standalone migration tool in
+[`migration/config/1-to-2/`](migration/config/1-to-2/README.md):
+
+```sh
+./migration/config/1-to-2/migrate.py /path/to/Library --dry-run
+./migration/config/1-to-2/migrate.py /path/to/Library
+```
+
+Commit `config.json` with the Library so rule changes are reviewable. A missing,
+broken, or schema-1 file is reported as `invalid_config`; it never falls back
+silently. Top-level directories omitted from `config.json` are ignored by
+`check`, and writes targeting an unconfigured collection fail with
+`collection_disabled`. The full key reference and worked examples are in
 [`docs/CATALOG-CONFIG.md`](docs/CATALOG-CONFIG.md).
 
 ## Tools
 
 | Tool | Function |
 | --- | --- |
-| `annex-lib-search` | Search by DOI, ISBN (hyphen-insensitive), title, author, hierarchical tags (subtree matching by default; `exact_tags=true` / `--exact-tags` for exact tag matching), capture dates, collection, or free text. Results group linked versions by work and identify the version that matched by short `entry_id`. `--export` is a CLI-only flag on `annex-lib search`, not an MCP tool parameter. |
+| `annex-lib-search` | Search by DOI, ISBN (hyphen-insensitive), title, author, hierarchical tags (subtree matching by default; `exact_tags=true` / `--exact-tags` for exact tag matching), capture dates, collection, metadata key-value filters (`fields` / `--fields` / repeatable `--field KEY=VALUE`, exact case-insensitive AND matching), or free text. Results group linked versions by work and identify the version that matched by short `entry_id`. `--export` is a CLI-only flag on `annex-lib search`, not an MCP tool parameter. |
 | `annex-lib-tags` | List the hierarchical tag tree with direct and subtree entry counts. Filter to a subtree with `prefix` and/or by `collection`; the CLI adds `--fmt tree` for an indented text tree. |
 | `annex-lib-tag` | Add, remove, replace (`set_tags`), or clear tags on one or more entries by `paths` (`entry_id`, bundle, `summary.md`, or `metadata.json`), or globally rename a tag and its descendants with `rename_from` + `rename_to`. Requires an idempotent `request_id`, optionally checks `revision` on a single entry, and commits all modified `metadata.json` files atomically. |
 | `annex-lib-attachments` | List tracked attachments by `path` or short `entry_id`, including git-annex placeholders. Set `refresh_local` to `true` to check current local availability. |
 | `annex-lib-check` | Report archive structure and metadata issues for a Library-relative `path` or the full checkout. |
-| `annex-lib-save` | Archive a prepared entry (`metadata.json` + `summary.md`) in `DOI`, `ISBN`, `Misc`, `Bilibili`, `YouTube`, `Vimeo` or `SelfHosted`. `metadata.body` is optional (defaults to empty `summary.md`). Automatically extracts PDF metadata and enriches online via Crossref/OpenLibrary when fields are missing unless `--local` / `local=true` is passed. `staged_files` are absolute paths and `request_id` makes retries replay-safe. |
-| `annex-lib-edit` | Apply `field_updates` to `metadata.json` at `path` or short `entry_id` with the expected `revision` and a stable `request_id`. |
+| `annex-lib-save` | Archive a prepared entry (`metadata.json` + `summary.md`) in any collection configured in `config.json`. `metadata.collection` is required; `metadata.body` is optional (defaults to empty `summary.md`). Generates missing IDs according to `auto_id` and accepts explicit IDs when `allow_explicit` is true. Automatically extracts PDF metadata and enriches online via Crossref/OpenLibrary when fields are missing unless `--local` / `local=true` is passed. `staged_files` are absolute paths and `request_id` makes retries replay-safe. |
+| `annex-lib-edit` | Apply `field_updates` to `metadata.json` at `path` or short `entry_id` with the expected `revision` and a stable `request_id`. Placeholder fields referenced by the collection's `bundle` / `entry_id` templates are immutable. |
 | `annex-lib-extract-metadata` | Inspect a local PDF (or Library bundle) to extract catalog metadata locally and, unless `--local` / `local=true` is set, query Crossref or OpenLibrary when bibliography fields are missing. |
 
-Saved layouts use `metadata.json` + pure Markdown `summary.md` in every collection: DOI writes `DOI/DOI-<doi with / as _>/`, ISBN writes `ISBN/ISBN-<isbn>/` (reusing an existing canonical directory for the same digits), SelfHosted and Misc write `<Collection>/<UTC timestamp>/`, and videos write `<Platform>/<video_id>/<author>_<YYYY-MM-DD>_<short title>/`. Staged Markdown attachments are committed as ordinary Git files; every other attachment goes to git-annex.
+The CLI also provides `status` (report resolved Library, index, and freshness)
+and `rebuild` (force a full rescan and atomic SQLite index rebuild).
+
+Saved layouts use `metadata.json` + pure Markdown `summary.md` in every configured collection, following each collection's `bundle`, `entry_id`, `auto_id`, and `assets_dir` settings in `config.json` (for example `config.example.json` configures `DOI`, `ISBN`, `Misc`, `SelfHosted`, `Bilibili`, `YouTube`, and `Vimeo`, while `presets/cheatsheet/` configures `Software`, `Runbooks`, and `References`). Staged Markdown attachments are committed as ordinary Git files; every other attachment goes to git-annex.
 
 Save and edit return the record locator and local commit SHA on a committed change. Retry `committed_index_pending` with the same request ID and payload to recover search visibility.
 

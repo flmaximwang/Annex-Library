@@ -122,6 +122,7 @@ PRESET_BUNDLES = {
     },
     "chemicals": {
         "Substances",
+        "Families",
         "Functionals",
         "Reactions",
     },

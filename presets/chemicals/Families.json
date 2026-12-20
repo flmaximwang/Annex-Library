@@ -1,0 +1,32 @@
+{
+  "schema": 2,
+  "format": {
+    "id": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "stage": "^(draft|library|deprecated|archived)$",
+    "category": "^(compound|element|ion|solvent|buffer|polymer|antibiotic|dye|cofactor|catalyst|gas|mixture|other)$",
+    "family_type": "^(macrocycle|lipid|steroid|dye|antibiotic|carbohydrate|surfactant|coordination|polymer|heterocycle|other)$",
+    "group_type": "^(hydrocarbon|oxygen|nitrogen|sulfur|phosphorus|halogen|heterocycle|acyl-derivative|reactive-handle|ligand|other)$",
+    "captured": "YYYY-MM-dd",
+    "verified": "YYYY-MM-dd"
+  },
+  "collections": {
+    "Families": {
+      "bundle": "{id}",
+      "entry_id": "FAM-{id}",
+      "auto_id": {
+        "template": "slug",
+        "field": "id",
+        "allow_explicit": true
+      },
+      "assets_dir": "assets",
+      "kind": "family",
+      "required": [
+        "id",
+        "title",
+        "captured",
+        "stage",
+        "tags"
+      ]
+    }
+  }
+}

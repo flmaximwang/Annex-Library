@@ -1,0 +1,35 @@
+{
+  "schema": 2,
+  "format": {
+    "id": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "software": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "host": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "topic": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "stage": "^(draft|library|deprecated|archived)$",
+    "type": "^(cheatsheet|guide|runbook|troubleshoot|config|reference|status|inventory)$",
+    "published": "YYYY-MM-dd",
+    "captured": "YYYY-MM-dd",
+    "verified": "YYYY-MM-dd"
+  },
+  "collections": {
+    "Hosts": {
+      "bundle": "{host}/{topic}",
+      "entry_id": "HOST-{host}_{topic}",
+      "auto_id": {
+        "template": "slug",
+        "field": "topic",
+        "allow_explicit": true
+      },
+      "assets_dir": "assets",
+      "kind": "host-status",
+      "required": [
+        "host",
+        "topic",
+        "title",
+        "captured",
+        "stage",
+        "tags"
+      ]
+    }
+  }
+}

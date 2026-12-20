@@ -66,6 +66,7 @@ CHEATSHEET_PRESET_PATHS = sorted(CHEATSHEET_PRESETS.glob("*.json"))
 
 def test_cheatsheet_presets_cover_expected_collections() -> None:
     assert {path.stem for path in CHEATSHEET_PRESET_PATHS} == {
+        "Hosts",
         "References",
         "Runbooks",
         "Software",
@@ -93,7 +94,7 @@ def test_cheatsheet_presets_share_format_and_merge_cleanly() -> None:
     }
     spec = parse_spec(json.dumps(merged), source="file")
     assert spec.schema == 2
-    assert set(spec.collections) == {"Software", "Runbooks", "References"}
+    assert set(spec.collections) == {"Software", "Hosts", "Runbooks", "References"}
 
 
 PRESET_BUNDLES = {

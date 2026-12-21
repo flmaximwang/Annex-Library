@@ -31,6 +31,7 @@ from .writes import (
     _list_remotes,
     _remote_exists,
     _require_archive_root,
+    _require_idle_git,
     _run_sync_git,
     _sync_plain_git,
     archive_write_lock,
@@ -146,6 +147,7 @@ def run_background_sync(
     changed = False
     remotes: list[str] = []
     with archive_write_lock(root) as git_dir:
+        _require_idle_git(root, git_dir)
         remotes = _configured_remotes(root)
         if not remotes:
             return {"status": "skipped", "reason": "no_remote", "trigger": trigger}
@@ -349,9 +351,12 @@ def _collect_budget_candidates(
     git_dir = Path(
         os.fsdecode(_git(root, "rev-parse", "--absolute-git-dir").stdout.rstrip(b"\r\n"))
     )
-    usage_bytes = _directory_bytes(git_dir / "annex" / "objects")
-    if disk_mode and not thin:
-        usage_bytes += sum(candidate.worktree_extra for candidate in candidates)
+    if disk_mode:
+        usage_bytes = _directory_bytes(git_dir / "annex" / "objects")
+        if not thin:
+            usage_bytes += sum(candidate.worktree_extra for candidate in candidates)
+    else:
+        usage_bytes = sum(candidate.size for candidate in candidates)
     return candidates, usage_bytes
 
 
@@ -416,6 +421,8 @@ def _drop_planned(
     git_dir: Path,
     selected: list[_Candidate],
     state: dict,
+    *,
+    disk_mode: bool = True,
 ) -> tuple[int, int, list[str]]:
     dropped_files = 0
     dropped_bytes = 0
@@ -423,15 +430,21 @@ def _drop_planned(
     for offset in range(0, len(selected), DROP_BATCH_SIZE):
         batch = selected[offset : offset + DROP_BATCH_SIZE]
         names = [candidate.path for candidate in batch]
-        _run_sync_git(root, "annex", "drop", "--", *names)
+        _git(root, "annex", "drop", "--", *names, check=False)
         for candidate in batch:
             if _verify_dropped(root, git_dir, candidate):
                 dropped_files += 1
-                dropped_bytes += candidate.size
+                dropped_bytes += _freed_bytes(candidate, disk_mode=disk_mode)
                 state["dropped_files"] = dropped_files
             else:
                 failed.append(candidate.path)
     return dropped_files, dropped_bytes, failed
+
+
+def _freed_bytes(candidate: _Candidate, *, disk_mode: bool) -> int:
+    return candidate.size + (
+        candidate.worktree_extra if disk_mode else 0
+    )
 
 
 def run_disk_budget(
@@ -448,6 +461,7 @@ def run_disk_budget(
     state = {"dropped_files": 0}
     try:
         with archive_write_lock(root) as git_dir:
+            _require_idle_git(root, git_dir)
             if not _annex_initialized(root, git_dir):
                 return {"status": "skipped", "reason": "not_annex"}
             budget_bytes = int(config.budget_gib * 1024**3)
@@ -501,11 +515,12 @@ def run_disk_budget(
             )
             selected: list[_Candidate] = []
             planned_bytes = 0
+            disk_mode = config.budget_mode == "disk"
             for candidate in eligible:
                 if planned_bytes >= excess:
                     break
                 selected.append(candidate)
-                planned_bytes += candidate.size
+                planned_bytes += _freed_bytes(candidate, disk_mode=disk_mode)
 
             details = {
                 **base,
@@ -527,7 +542,7 @@ def run_disk_budget(
                     **details,
                 }
             dropped_files, dropped_bytes, failed = _drop_planned(
-                root, git_dir, selected, state
+                root, git_dir, selected, state, disk_mode=disk_mode
             )
             state["dropped_files"] = dropped_files
             return {
@@ -633,7 +648,7 @@ class MaintenanceManager:
             )
             self._thread.start()
 
-    def stop(self, timeout: float | None = None) -> None:
+    def stop(self, timeout: float | None = 10.0) -> None:
         with self._condition:
             self._stopping = True
             self._condition.notify_all()
@@ -700,9 +715,9 @@ class MaintenanceManager:
                     if periodic_due or write_due:
                         if periodic_due:
                             trigger = "periodic"
+                            self._write_deadline = None
                         else:
                             trigger = "write"
-                        if write_due:
                             self._write_deadline = None
                         task = ("sync", trigger, periodic_due)
                     else:

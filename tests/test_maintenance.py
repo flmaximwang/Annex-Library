@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import shutil
@@ -50,7 +51,7 @@ from annex_library.tools import (
     annex_lib_search,
     annex_lib_sync,
 )
-from annex_library.writes import _remote_exists
+from annex_library.writes import WriteError, _remote_exists
 from tests.fixtures import build_fixture, clone_fixture
 from tests.test_search import WILEY_ENTRY_ID
 
@@ -1346,4 +1347,231 @@ def test_http_write_triggers_debounced_sync_and_status_endpoint(
     finally:
         maintenance.stop()
         manager.detach_maintenance()
+        manager.stop()
+
+
+# --------------------------------------------------------------------------- #
+# 6. Review edge cases: sizing modes, partial drops, idle guard, shutdown
+# --------------------------------------------------------------------------- #
+
+
+@requires_annex
+def test_disk_budget_mode_sizing_and_unlocked_eviction_factor(
+    tmp_path: Path,
+) -> None:
+    root = _init_annex_repo(tmp_path)
+    _annex_commit(root, "bundle/old.pdf", b"%PDF" + b"A" * 96, 1_600_000_000)
+    _annex_commit(root, "bundle/new.pdf", b"%PDF" + b"B" * 96, 1_600_000_100)
+    _git(root, "annex", "unlock", "--", "bundle/old.pdf", "bundle/new.pdf")
+    _git(root, "commit", "-qm", "unlock budget files")
+    _setup_annex_remote(root, tmp_path)
+    git_dir = Path(_git_out(root, "rev-parse", "--absolute-git-dir"))
+    assert _directory_bytes(git_dir / "annex" / "objects") == 200
+    assert not (root / "bundle" / "old.pdf").is_symlink()
+    assert (root / "bundle" / "old.pdf").stat().st_size == 100
+    manager = _make_manager(tmp_path, root, "budget-modes")
+    try:
+        huge = 10_000 / (1024**3)
+        disk = run_disk_budget(
+            manager,
+            MaintenanceConfig(
+                budget_gib=huge,
+                budget_mode="disk",
+                budget_grace_days=0,
+            ),
+            now=time.time() + 10,
+        )
+        content = run_disk_budget(
+            manager,
+            MaintenanceConfig(
+                budget_gib=huge,
+                budget_mode="content",
+                budget_grace_days=0,
+            ),
+            now=time.time() + 10,
+        )
+        assert disk["status"] == "within_budget"
+        assert content["status"] == "within_budget"
+        assert disk["usage_bytes"] == 400
+        assert content["usage_bytes"] == 200
+
+        # Disk usage 400, budget 250, soft limit int(250*0.95)=237:
+        # excess=163, and each unlocked drop frees 100 object + 100 worktree
+        # bytes = 200, so one drop is sufficient.
+        evicted = run_disk_budget(
+            manager,
+            MaintenanceConfig(
+                budget_gib=250 / (1024**3),
+                budget_mode="disk",
+                budget_grace_days=0,
+            ),
+            now=time.time() + 10,
+        )
+        assert evicted["status"] == "dropped"
+        assert evicted["usage_bytes"] == 400
+        assert evicted["excess_bytes"] == 163
+        assert evicted["planned_files"] == 1
+        assert evicted["planned_bytes"] == 200
+        assert evicted["dropped_files"] == 1
+        assert evicted["dropped_bytes"] == 200
+        remaining = [
+            path
+            for path in ("bundle/old.pdf", "bundle/new.pdf")
+            if probe_local_present(root / path)
+        ]
+        assert len(remaining) == 1
+    finally:
+        manager.stop()
+
+
+@requires_annex
+def test_disk_budget_verifies_every_file_after_partial_batch_drop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _init_annex_repo(tmp_path)
+    _annex_commit(root, "bundle/a.pdf", b"%PDF" + b"A" * 96, 1_600_000_000)
+    _annex_commit(root, "bundle/b.pdf", b"%PDF" + b"B" * 96, 1_600_000_100)
+    _setup_annex_remote(root, tmp_path)
+    manager = _make_manager(tmp_path, root, "budget-partial")
+    refreshed: list[bool] = []
+    original_refresh = manager.refresh_now
+
+    def spy_refresh(*args, **kwargs):
+        refreshed.append(True)
+        return original_refresh(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "refresh_now", spy_refresh)
+    original_git = maintenance_module._git
+    observed: list[list[str]] = []
+
+    def partial_git(cwd, *args, check=True):
+        if args[:2] == ("annex", "drop"):
+            names = list(args[args.index("--") + 1 :])
+            observed.append(names)
+            first = original_git(cwd, "annex", "drop", "--", names[0], check=False)
+            return subprocess.CompletedProcess(
+                ["git", *args], 1, first.stdout, first.stderr
+            )
+        return original_git(cwd, *args, check=check)
+
+    monkeypatch.setattr(maintenance_module, "_git", partial_git)
+    try:
+        result = run_disk_budget(
+            manager,
+            MaintenanceConfig(
+                budget_gib=_tiny_budget(),
+                budget_grace_days=0,
+            ),
+            now=time.time() + 10,
+        )
+        assert observed == [["bundle/a.pdf", "bundle/b.pdf"]]
+        assert result["status"] == "dropped"
+        assert result["dropped_files"] == 1
+        assert result["dropped_bytes"] == 100
+        assert result["failed_files"] == ["bundle/b.pdf"]
+        assert not (root / "bundle" / "a.pdf").exists()
+        assert (root / "bundle" / "b.pdf").exists()
+        assert refreshed == [True]
+    finally:
+        manager.stop()
+
+
+@requires_annex
+def test_maintenance_idle_git_guard_blocks_sync_and_budget(
+    tmp_path: Path,
+) -> None:
+    root = _budget_repo(tmp_path)
+    manager = _make_manager(tmp_path, root, "idle-guard")
+    try:
+        git_dir = Path(_git_out(root, "rev-parse", "--absolute-git-dir"))
+        (git_dir / "MERGE_HEAD").write_text("deadbeef\n", encoding="utf-8")
+
+        with pytest.raises(WriteError) as sync_failure:
+            run_background_sync(manager, MaintenanceConfig(sync_interval=60))
+        assert sync_failure.value.code == "conflict"
+
+        with pytest.raises(WriteError) as budget_failure:
+            run_disk_budget(
+                manager,
+                MaintenanceConfig(
+                    budget_gib=_tiny_budget(),
+                    budget_grace_days=0,
+                ),
+                now=time.time() + 10,
+            )
+        assert budget_failure.value.code == "conflict"
+        assert (root / "bundle" / "old.pdf").exists()
+    finally:
+        manager.stop()
+
+
+def test_periodic_sync_clears_pending_write_deadline(tmp_path: Path) -> None:
+    root = _init_annex_repo(tmp_path)
+    manager = _make_manager(tmp_path, root, "periodic-coalesce")
+    calls: list[str] = []
+    first_sync = threading.Event()
+
+    def fake_sync(manager, config, *, trigger="periodic"):
+        calls.append(trigger)
+        first_sync.set()
+        return {"status": "synced", "trigger": trigger}
+
+    maintenance = MaintenanceManager(
+        manager,
+        MaintenanceConfig(
+            sync_interval=5.0,
+            sync_on_write=True,
+            sync_debounce=0.5,
+        ),
+        initial_sync_delay=0.25,
+        initial_budget_delay=0.0,
+        run_sync=fake_sync,
+        run_budget=lambda manager, config: {"status": "disabled"},
+    )
+    try:
+        maintenance.start()
+        maintenance.notify_write()
+        assert first_sync.wait(2.0)
+        # Long enough for the pre-existing write debounce to have fired if it
+        # had not been coalesced into the periodic sync.
+        time.sleep(0.65)
+        assert calls == ["periodic"]
+    finally:
+        maintenance.stop(timeout=1.0)
+        manager.stop()
+
+
+def test_maintenance_stop_has_bounded_default_timeout(tmp_path: Path) -> None:
+    signature = inspect.signature(MaintenanceManager.stop)
+    assert signature.parameters["timeout"].default == 10.0
+
+    root = _init_annex_repo(tmp_path)
+    manager = _make_manager(tmp_path, root, "stalled-stop")
+    started = threading.Event()
+    release = threading.Event()
+
+    def stalled_sync(manager, config, *, trigger="periodic"):
+        started.set()
+        release.wait(5.0)
+        return {"status": "synced"}
+
+    maintenance = MaintenanceManager(
+        manager,
+        MaintenanceConfig(sync_interval=0.01),
+        initial_sync_delay=0.01,
+        initial_budget_delay=0.0,
+        run_sync=stalled_sync,
+        run_budget=lambda manager, config: {"status": "disabled"},
+    )
+    try:
+        maintenance.start()
+        assert started.wait(2.0)
+        before = time.monotonic()
+        maintenance.stop(timeout=0.05)
+        elapsed = time.monotonic() - before
+        assert elapsed < 1.0
+        assert maintenance._thread is not None and maintenance._thread.is_alive()
+    finally:
+        release.set()
+        maintenance.stop(timeout=2.0)
         manager.stop()

@@ -10,7 +10,7 @@ Schema-2 presets for a people, institutions, and organizations Annex Library (`R
 
 Shared top-level `"format"` rules:
 
-- `id`: ASCII kebab-case (`^[a-z0-9]+(?:-[a-z0-9]+)*$`). Pass explicit ASCII kebab-case slugs for Chinese names.
+- `id`: ASCII kebab-case (`^[a-z0-9]+(?:-[a-z0-9]+)*$`). `slug` generates ASCII kebab-case automatically for Chinese/non-ASCII names (falling back to a deterministic `item-<hash>` or `<ascii-prefix>-<hash>`); an explicit ASCII kebab-case slug may still be passed.
 - `stage`: `draft | library | deprecated | archived` (defaults to `library` on `save`).
 - `type` (optional): `person | university | institute | repository | database | society | association | company | group | other`.
 - `captured`, `verified` (optional): `YYYY-MM-dd`.

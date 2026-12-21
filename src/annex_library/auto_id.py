@@ -16,10 +16,12 @@ Public surface:
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import re
 import secrets
 import string
 import time
+import unicodedata
 import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -32,6 +34,7 @@ _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _DIGITS_RE = re.compile(r"^[0-9]+$")
 _BARE_ALLOWED_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SLUG_WORDS_RE = re.compile(r"[^\W_]+", flags=re.UNICODE)
+_ASCII_WORDS_RE = re.compile(r"[a-z0-9]+")
 
 _ALNUM_CHARS = string.ascii_lowercase + string.digits
 _ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -430,11 +433,35 @@ def _encode_ulid(ms: int) -> str:
 
 def _slugify(title: object, max_length: int) -> str:
     if not isinstance(title, str):
-        return "untitled"
-    words = _SLUG_WORDS_RE.findall(title)
-    slug = "-".join(words).lower()
-    slug = slug[:max_length].rstrip("-")
-    return slug or "untitled"
+        return "untitled"[:max_length]
+
+    nfkc_title = unicodedata.normalize("NFKC", title)
+    stripped = "".join(
+        ch
+        for ch in unicodedata.normalize("NFKD", nfkc_title)
+        if not unicodedata.combining(ch)
+    )
+    ascii_tokens = _ASCII_WORDS_RE.findall(stripped.lower())
+    dropped_non_ascii = any(
+        not ch.isascii()
+        for word in _SLUG_WORDS_RE.findall(stripped)
+        for ch in word
+    )
+
+    if not dropped_non_ascii:
+        slug = "-".join(ascii_tokens)[:max_length].rstrip("-")
+        return slug or "untitled"[:max_length]
+
+    canonical_title = " ".join(nfkc_title.split()).casefold()
+    hash8 = hashlib.sha256(canonical_title.encode("utf-8")).hexdigest()[:8]
+    if ascii_tokens:
+        if max_length <= len(hash8) + 1:
+            return hash8[:max_length]
+        prefix = "-".join(ascii_tokens)[: max_length - 1 - len(hash8)].rstrip("-")
+        return f"{prefix}-{hash8}"
+    if max_length >= len("item-") + len(hash8):
+        return f"item-{hash8}"
+    return hash8[:max_length]
 
 
 def _format_date_token(token: str, when: dt.datetime) -> str:

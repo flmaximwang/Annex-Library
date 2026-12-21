@@ -1,13 +1,20 @@
 """Write paths honour the checkout's config.json."""
 
 import json
+import re
 import subprocess
 
 import pytest
 
 from annex_library.index import Index
 from annex_library.refresh import IndexManager
-from annex_library.tools import ToolError, annex_lib_edit, annex_lib_save, annex_lib_search
+from annex_library.tools import (
+    ToolError,
+    annex_lib_check,
+    annex_lib_edit,
+    annex_lib_save,
+    annex_lib_search,
+)
 from tests.fixtures import clone_fixture
 
 
@@ -79,6 +86,40 @@ DOI_REQUIRES_JOURNAL = {
         "DOI": {
             **DOI_ONLY["collections"]["DOI"],
             "required": [*DOI_ONLY["collections"]["DOI"]["required"], "journal"],
+        }
+    },
+}
+
+PRODUCTS_ONLY = {
+    "schema": 2,
+    "format": {
+        "vendor": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+        "id": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+        "stage": "^(draft|library|deprecated|archived)$",
+        "category": "^(reagent|consumable|instrument|equipment|software|cloud|service|hardware|electronics|other)$",
+        "captured": "YYYY-MM-dd",
+        "verified": "YYYY-MM-dd",
+        "quoted": "YYYY-MM-dd",
+    },
+    "collections": {
+        "Products": {
+            "bundle": "{vendor}/{id}",
+            "entry_id": "P-{vendor}_{id}",
+            "auto_id": {
+                "template": "slug",
+                "field": "id",
+                "allow_explicit": True,
+            },
+            "assets_dir": "assets",
+            "kind": "product",
+            "required": [
+                "vendor",
+                "id",
+                "title",
+                "captured",
+                "stage",
+                "tags",
+            ],
         }
     },
 }
@@ -206,3 +247,35 @@ def test_edit_rejects_disabled_collection(writer):
         )
     assert unindexed.value.code == "not_found"
     assert_no_commit(root, before)
+
+
+def test_slug_auto_id_saves_chinese_title_in_products_collection(writer):
+    root = writer.index.library_root
+    write_config(root, PRODUCTS_ONLY)
+    saved = annex_lib_save(
+        writer,
+        metadata={
+            "collection": "Products",
+            "vendor": "acme",
+            "title": "葡萄糖脱氢酶",
+            "captured": "2026-11-21",
+            "stage": "library",
+            "tags": ["enzyme"],
+            "body": "# 葡萄糖脱氢酶\n",
+        },
+        request_id="products-cjk-slug",
+    )
+    assert saved["status"] == "committed"
+    generated_id = saved["id"]
+    assert re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", generated_id)
+    assert generated_id.startswith("item-")
+    assert saved["bundle"] == f"Products/acme/{generated_id}"
+    assert saved["entry_id"] == f"P-acme_{generated_id}"
+    metadata = json.loads((root / saved["metadata_path"]).read_text(encoding="utf-8"))
+    assert metadata["id"] == generated_id
+
+    checked = annex_lib_check(writer)
+    assert checked["ok"] is True
+    assert not [
+        item for item in checked["diagnostics"] if item.get("severity") == "error"
+    ]

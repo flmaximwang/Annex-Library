@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import hashlib
 import os
 import re
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 
@@ -33,6 +35,13 @@ UUID7_RE = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
 )
 ULID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
+SLUG_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
+
+
+def expected_slug_hash(title: str) -> str:
+    nfkc = unicodedata.normalize("NFKC", title)
+    canonical = " ".join(nfkc.split()).casefold()
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:8]
 
 
 def ulid_timestamp(value: str) -> int:
@@ -227,7 +236,13 @@ def test_slug_preset() -> None:
     [
         ("Docker Compose Guide", "docker-compose-guide"),
         ("  Leading   and   trailing  ", "leading-and-trailing"),
-        ("Café 日本語_Test!!", "café-日本語-test"),
+        ("Café", "cafe"),
+        ("Café Test!!", "cafe-test"),
+        ("ＡＢＣ１２３", "abc123"),
+        ("Café 日本語_Test!!", "cafe-test-9b2be097"),
+        ("葡萄糖脱氢酶", "item-6e79aef4"),
+        ("FAD-GDH 葡萄糖脱氢酶", "fad-gdh-eaed3a7a"),
+        ("ELISA 试剂盒", "elisa-29aa8969"),
         ("MiXeD CASE 123", "mixed-case-123"),
         ("snake_case-under_score", "snake-case-under-score"),
         ("", "untitled"),
@@ -242,7 +257,99 @@ def test_slug_preset_unicode_and_fallback(title: object, expected: str) -> None:
     fields: dict[str, object] = {}
     if title is not None:
         fields["title"] = title
-    assert generate_auto_id(make("slug"), fields, now=NOW) == expected
+    value = generate_auto_id(make("slug"), fields, now=NOW)
+    assert value == expected
+    assert SLUG_RE.fullmatch(value)
+
+
+def test_slug_hash_suffix_matches_canonical_title() -> None:
+    for title in (
+        "葡萄糖脱氢酶",
+        "FAD-GDH 葡萄糖脱氢酶",
+        "ELISA 试剂盒",
+        "Café 日本語_Test!!",
+    ):
+        value = generate_auto_id(make("slug"), {"title": title}, now=NOW)
+        assert value.endswith(expected_slug_hash(title))
+        assert SLUG_RE.fullmatch(value)
+
+    # NFKC, whitespace collapsing and casefolding make equivalent titles hash alike.
+    base = generate_auto_id(make("slug"), {"title": "ELISA 试剂盒"}, now=NOW)
+    assert generate_auto_id(make("slug"), {"title": "  ELISA   试剂盒  "}, now=NOW) == base
+    assert generate_auto_id(make("slug"), {"title": "elisa 试剂盒"}, now=NOW) == base
+
+    # Different CJK titles that share an ASCII prefix stay distinct.
+    other = generate_auto_id(make("slug"), {"title": "ELISA 缓冲液"}, now=NOW)
+    assert other != base
+    assert base.startswith("elisa-") and other.startswith("elisa-")
+
+
+def test_slug_preset_is_deterministic_for_non_ascii_titles() -> None:
+    spec = make("slug")
+    for title in (
+        "葡萄糖脱氢酶",
+        "FAD-GDH 葡萄糖脱氢酶",
+        "ELISA 试剂盒",
+        "ELISA 缓冲液",
+        "Café 日本語_Test!!",
+    ):
+        first = generate_auto_id(spec, {"title": title}, now=NOW)
+        assert generate_auto_id(spec, {"title": title}, now=NOW) == first
+
+
+def test_slug_width_truncates_ascii_prefix_before_hash() -> None:
+    pure_hash = expected_slug_hash("葡萄糖脱氢酶")
+    pure_fields = {"title": "葡萄糖脱氢酶"}
+    assert generate_auto_id(make("{slug:4}"), pure_fields, now=NOW) == pure_hash[:4]
+    assert generate_auto_id(make("{slug:8}"), pure_fields, now=NOW) == pure_hash[:8]
+    assert generate_auto_id(make("{slug:12}"), pure_fields, now=NOW) == pure_hash[:8]
+    assert generate_auto_id(make("{slug:13}"), pure_fields, now=NOW) == f"item-{pure_hash}"
+    assert generate_auto_id(make("{slug:20}"), pure_fields, now=NOW) == f"item-{pure_hash}"
+
+    mixed = "FAD-GDH 葡萄糖脱氢酶"
+    mixed_fields = {"title": mixed}
+    mixed_hash = expected_slug_hash(mixed)
+    assert generate_auto_id(make("{slug:4}"), mixed_fields, now=NOW) == mixed_hash[:4]
+    assert generate_auto_id(make("{slug:8}"), mixed_fields, now=NOW) == mixed_hash[:8]
+    assert generate_auto_id(make("{slug:10}"), mixed_fields, now=NOW) == f"f-{mixed_hash}"
+    assert generate_auto_id(make("{slug:12}"), mixed_fields, now=NOW) == f"fad-{mixed_hash}"
+    assert (
+        generate_auto_id(make("{slug:20}"), mixed_fields, now=NOW)
+        == f"fad-gdh-{mixed_hash}"
+    )
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        None,
+        123,
+        "",
+        "___---!!!",
+        "Docker Compose Guide",
+        "Café Test!!",
+        "ＡＢＣ１２３",
+        "葡萄糖脱氢酶",
+        "FAD-GDH 葡萄糖脱氢酶",
+        "ELISA 试剂盒",
+        "Café 日本語_Test!!",
+        "Привет мир",
+        "日本語",
+        "🔥",
+        "x" * 200,
+    ],
+)
+def test_slug_width_bounds_are_valid_ascii_kebab_case(title: object) -> None:
+    fields = {} if title is None else {"title": title}
+    for width in range(1, 121):
+        value = generate_auto_id(make(f"{{slug:{width}}}"), fields, now=NOW)
+        assert value
+        assert len(value) <= width
+        assert SLUG_RE.fullmatch(value), (title, width, value)
+
+    preset = generate_auto_id(make("slug"), fields, now=NOW)
+    assert 1 <= len(preset) <= 60
+    assert SLUG_RE.fullmatch(preset)
 
 
 def test_slug_preset_max_length_and_trailing_hyphen() -> None:

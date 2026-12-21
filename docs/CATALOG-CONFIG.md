@@ -133,12 +133,12 @@ Object keys:
 
 Unknown object keys are rejected. Template forms:
 
-- **Named presets** (bare string): `utc_timestamp` (`YYYYMMDDTHHMMSS.ffffffZ`), `iso_timestamp` (`YYYY-MM-DDTHH-mm-ssZ`), `uuid4` (canonical UUID-4), `uuid4_hex` (32 lowercase hex), `uuid7` (time-ordered UUID-7), `ulid` (26-character ULID), `unix_ms`, `unix_s`, `slug` (lowercase title slug, max 60 chars, `untitled` fallback).
+- **Named presets** (bare string): `utc_timestamp` (`YYYYMMDDTHHMMSS.ffffffZ`), `iso_timestamp` (`YYYY-MM-DDTHH-mm-ssZ`), `uuid4` (canonical UUID-4), `uuid4_hex` (32 lowercase hex), `uuid7` (time-ordered UUID-7), `ulid` (26-character ULID), `unix_ms`, `unix_s`, `slug` (ASCII kebab-case title slug, max 60 chars, `untitled` fallback; non-ASCII titles fall back to a deterministic `item-<hash>`, or `<ascii-prefix>-<hash>` when ASCII words are present).
 - **Bare date/time templates**: date/time tokens `YYYY`, `YY`, `MM`, `DD`/`dd`, `HH`, `mm`, `ss`, `SSS` (milliseconds), `ffffff` (microseconds), plus literal `-`, `_`, `.`, digits, `T`, `Z`. A bare template must contain at least one date/time token (examples: `YYYY-MM-DD`, `YYYYMMDD_HHmmss`, `YYYY-MM-DD_HH-mm-ss`).
 - **Braced composable templates**:
   - Date/time tokens: `{YYYY}`, `{YY}`, `{MM}`, `{DD}`, `{dd}`, `{HH}`, `{mm}`, `{ss}`, `{SSS}`, `{ffffff}`; combined tokens `{YYYY-MM-DD}`, `{YYYY-MM-dd}`, `{YYYYMMDD}`, `{YYYY-MM}`, `{HHmmss}`.
   - Presets inside braces: `{utc_timestamp}`, `{iso_timestamp}`, `{unix_ms}`, `{unix_s}`, `{uuid4}`, `{uuid7}`, `{ulid}`, `{slug}`, `{seq}`.
-  - Parameterized tokens `{name:width}` (positive integer width): `uuid4` (≤32), `uuid7` (≤32), `hex` (≤64), `rand` (≤64), `alnum` (≤64), `slug` (≤120), `seq` (≤12). For example `{uuid4:8}`, `{slug:20}`, `{hex:12}`, `{seq:3}`.
+  - Parameterized tokens `{name:width}` (positive integer width): `uuid4` (≤32), `uuid7` (≤32), `hex` (≤64), `rand` (≤64), `alnum` (≤64), `slug` (≤120), `seq` (≤12). For example `{uuid4:8}`, `{slug:20}`, `{hex:12}`, `{seq:3}`. Slug output is always ASCII kebab-case (`^[a-z0-9]+(?:-[a-z0-9]+)*$`); non-ASCII word characters that do not fold to ASCII are replaced with an 8-character SHA-256 suffix, and truncation keeps `{slug:width}` within its width.
   - Metadata field tokens such as `{software}` or `{title}` resolve a nonempty scalar metadata field (applying any configured `encode` mapping for that field).
   - At most one `{seq}`/`{seq:N}` token is allowed per template. Without a width the sequence is unpadded; with `{seq:N}` it is zero-padded to `N` digits. The next number is one more than the highest matching existing ID in the collection (bundle directory names and stored ID fields).
 

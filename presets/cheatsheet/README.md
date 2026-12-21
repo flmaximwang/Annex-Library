@@ -16,7 +16,7 @@ All four presets share the same top-level `"format"` rules:
 - `type` (optional): `cheatsheet | guide | runbook | troubleshoot | config | reference | status | inventory`.
 - `captured`, `published`, `verified` (optional): `YYYY-MM-dd` (`References.published` also accepts `YYYY-MM`, `YYYY`, or `unknown`). For `Hosts`, keep only quasi-static host baseline state (hardware, service/port table, paths, known constraints) — not real-time monitoring or secrets — and maintain `verified` whenever re-checked.
 
-> Note: When saving records with non-ASCII (e.g. Chinese) titles into `Software`, `Hosts`, or `Runbooks`, pass an explicit ASCII kebab-case `topic` / `id` so it satisfies the slug format rule.
+> Note: `slug` always generates ASCII kebab-case `topic` / `id`, including for non-ASCII (e.g. Chinese) titles: pure non-ASCII titles become a deterministic `item-<hash>`, and mixed ASCII/non-ASCII titles become `<ascii-prefix>-<hash>`. An explicit ASCII kebab-case `topic` / `id` may still be passed.
 
 ## Combine all presets into `config.json`
 

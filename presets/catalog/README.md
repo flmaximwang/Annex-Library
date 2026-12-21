@@ -10,7 +10,7 @@ Schema-2 presets for a vendor, product, and service catalog Annex Library (repla
 
 Shared top-level `"format"` rules:
 
-- `vendor`, `id`: ASCII kebab-case (`^[a-z0-9]+(?:-[a-z0-9]+)*$`). Pass explicit ASCII kebab-case slugs for Chinese company/product names.
+- `vendor`, `id`: ASCII kebab-case (`^[a-z0-9]+(?:-[a-z0-9]+)*$`). `slug` generates ASCII kebab-case automatically: Chinese/non-ASCII titles fall back to a deterministic `item-<hash>` (or `<ascii-prefix>-<hash>` when the title also has ASCII words), and an explicit ASCII kebab-case slug may still be passed.
 - `stage`: `draft | library | deprecated | archived` (defaults to `library` on `save`).
 - `category` (optional): `reagent | consumable | instrument | equipment | software | cloud | service | hardware | electronics | other`.
 - `captured`, `verified` (optional), `quoted` (optional quote date): `YYYY-MM-dd`.

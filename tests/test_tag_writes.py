@@ -261,7 +261,6 @@ def test_validation_errors_reject_without_committing(writer):
     before = git(root, "rev-parse", "HEAD")
 
     cases = [
-        ("missing-request-id", {"paths": [WILEY_ENTRY_ID], "add": ["x"]}),
         ("empty-paths", {"paths": [], "add": ["x"], "request_id": "bad-empty"}),
         ("non-list-paths", {"paths": "Misc/x", "add": ["x"], "request_id": "bad-paths"}),
         ("blank-path", {"paths": ["  "], "add": ["x"], "request_id": "bad-blank"}),
@@ -549,6 +548,7 @@ def test_global_rename_zero_matches_is_unchanged(writer):
     assert result == {
         "status": "unchanged",
         "commit_sha": None,
+        "request_id": "rename-none",
         "operation": "rename",
         "updated": [],
         "unchanged": [],
@@ -639,11 +639,13 @@ def test_request_id_replay_is_idempotent_and_mismatch_conflicts(writer):
     args = dict(paths=[WILEY_ENTRY_ID], add=["replay-tag"], request_id="tag-replay")
     first = annex_lib_tag(writer, **args)
     assert first["status"] == "committed"
+    assert first["request_id"] == "tag-replay"
     assert first["replayed"] is False
     assert git(root, "rev-parse", "HEAD") == first["commit_sha"]
 
     replay = annex_lib_tag(writer, **args)
     assert replay["status"] == "committed"
+    assert replay["request_id"] == "tag-replay"
     assert replay["replayed"] is True
     assert replay["commit_sha"] == first["commit_sha"]
     assert replay["updated"] == first["updated"]
@@ -658,6 +660,41 @@ def test_request_id_replay_is_idempotent_and_mismatch_conflicts(writer):
         )
     assert mismatch.value.code == "conflict"
     assert git(root, "rev-parse", "HEAD") == first["commit_sha"]
+
+
+def test_omitted_request_id_is_auto_generated(writer):
+    root = writer.index.library_root
+    result = annex_lib_tag(writer, paths=[WILEY_ENTRY_ID], add=["auto-tag"])
+    assert result["status"] == "committed"
+    assert result["replayed"] is False
+    assert result["commit_sha"] == git(root, "rev-parse", "HEAD")
+    request_id = result["request_id"]
+    assert isinstance(request_id, str) and request_id
+    assert request_id.isascii() and len(request_id) <= 256
+    assert "auto-tag" in read_metadata(root, WILEY_META_PATH)["tags"]
+
+    unchanged = annex_lib_tag(writer, paths=[WILEY_ENTRY_ID], add=["auto-tag"])
+    assert unchanged["status"] == "unchanged"
+    assert unchanged["commit_sha"] is None
+    assert isinstance(unchanged["request_id"], str) and unchanged["request_id"]
+    assert unchanged["request_id"] != request_id
+    assert git(root, "rev-parse", "HEAD") == result["commit_sha"]
+
+
+@pytest.mark.parametrize("bad", ["", "   ", "x" * 257])
+def test_invalid_explicit_request_id_is_rejected(writer, bad):
+    root = writer.index.library_root
+    before = git(root, "rev-parse", "HEAD")
+    with pytest.raises(ToolError) as failure:
+        annex_lib_tag(
+            writer,
+            paths=[WILEY_ENTRY_ID],
+            add=["bad-request-id"],
+            request_id=bad,
+        )
+    assert failure.value.code == "invalid_argument"
+    assert git(root, "rev-parse", "HEAD") == before
+    assert "bad-request-id" not in read_metadata(root, WILEY_META_PATH)["tags"]
 
 
 def test_noop_update_creates_no_commit(writer):
@@ -678,6 +715,7 @@ def test_noop_update_creates_no_commit(writer):
         assert result == {
             "status": "unchanged",
             "commit_sha": None,
+            "request_id": f"noop-{next(iter(kwargs))}",
             "operation": "update",
             "updated": [],
             "unchanged": [WILEY_ENTRY_ID],

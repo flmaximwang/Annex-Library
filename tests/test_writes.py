@@ -56,6 +56,7 @@ def test_scoped_save_and_attachment_equality(writer, tmp_path):
     args = dict(metadata=paper(), staged_files=[str(pdf)])
     saved = annex_lib_save(writer, **args, request_id="doi-1")
     assert saved["status"] == "committed"
+    assert saved["request_id"] == "doi-1"
     assert saved["entry_id"] == "DOI-10.5555_acceptance"
     attachment = saved["bundle"] + "/paper.pdf"
     assert set(git(root, "show", "--format=", "--name-only", saved["commit_sha"]).splitlines()) == {
@@ -68,9 +69,13 @@ def test_scoped_save_and_attachment_equality(writer, tmp_path):
     assert git(root, "ls-files", "-s", "README.md") == staged_blob
     assert readme.read_text() == "unstaged\n"
     assert annex_lib_search(writer, doi=paper()["doi"])["total_works"] == 1
-    assert annex_lib_save(writer, **args, request_id="doi-1")["commit_sha"] == saved["commit_sha"]
+    replay = annex_lib_save(writer, **args, request_id="doi-1")
+    assert replay["commit_sha"] == saved["commit_sha"]
+    assert replay["request_id"] == "doi-1"
     git(root, "annex", "drop", "--force", attachment)
-    assert annex_lib_save(writer, **args, request_id="doi-2")["status"] == "unchanged"
+    unchanged = annex_lib_save(writer, **args, request_id="doi-2")
+    assert unchanged["status"] == "unchanged"
+    assert unchanged["request_id"] == "doi-2"
     assert git(root, "rev-parse", "HEAD") == saved["commit_sha"]
     pdf.write_bytes(b"%PDF-1.4 changed")
     for request_id in ("doi-1", "doi-3"):
@@ -153,6 +158,7 @@ def test_edit_one_version_by_path_or_entry_id_and_preserve_summary(writer):
     args = dict(path=ARXIV_ENTRY_ID, revision=version["revision"], field_updates={"tags": [*version["tags"], "verified"]})
     result = annex_lib_edit(writer, **args, request_id="edit-1")
     assert result["status"] == "committed"
+    assert result["request_id"] == "edit-1"
     assert git(root, "show", "--format=", "--name-only", result["commit_sha"]) == ARXIV_META_PATH
     assert preprint.read_bytes() == original_summary
     assert "verified" in json.loads((root / ARXIV_META_PATH).read_text())["tags"]
@@ -162,8 +168,12 @@ def test_edit_one_version_by_path_or_entry_id_and_preserve_summary(writer):
     work = annex_lib_search(writer, tags=["verified"])["works"][0]
     assert work["matched_version"] == ARXIV_ENTRY_ID
     current = next(version for version in work["versions"] if version["entry_id"] == ARXIV_ENTRY_ID)
-    assert annex_lib_edit(writer, **{**args, "revision": current["revision"]}, request_id="edit-noop")["status"] == "unchanged"
-    assert annex_lib_edit(writer, **args, request_id="edit-1")["commit_sha"] == result["commit_sha"]
+    noop = annex_lib_edit(writer, **{**args, "revision": current["revision"]}, request_id="edit-noop")
+    assert noop["status"] == "unchanged"
+    assert noop["request_id"] == "edit-noop"
+    replay = annex_lib_edit(writer, **args, request_id="edit-1")
+    assert replay["commit_sha"] == result["commit_sha"]
+    assert replay["request_id"] == "edit-1"
     with pytest.raises(ToolError) as failure:
         annex_lib_edit(writer, **args, request_id="edit-stale")
     assert failure.value.code == "conflict"
@@ -171,3 +181,63 @@ def test_edit_one_version_by_path_or_entry_id_and_preserve_summary(writer):
     with pytest.raises(ToolError) as failure:
         annex_lib_edit(writer, **{**args, "revision": current["revision"]}, request_id="edit-moved")
     assert failure.value.code == "conflict"
+
+
+def test_omitted_request_id_is_auto_generated_for_save_and_edit(writer):
+    root = writer.index.library_root
+    saved = annex_lib_save(writer, metadata=paper())
+    assert saved["status"] == "committed"
+    assert saved["replayed"] is False
+    assert saved["commit_sha"] == git(root, "rev-parse", "HEAD")
+    save_request_id = saved["request_id"]
+    assert isinstance(save_request_id, str) and save_request_id
+    assert save_request_id.isascii() and len(save_request_id) <= 256
+
+    unchanged = annex_lib_save(writer, metadata=paper())
+    assert unchanged["status"] == "unchanged"
+    assert unchanged["commit_sha"] is None
+    assert isinstance(unchanged["request_id"], str) and unchanged["request_id"]
+    assert unchanged["request_id"] != save_request_id
+
+    work = annex_lib_search(writer, doi=paper()["doi"])["works"][0]
+    version = work["versions"][0]
+    edited = annex_lib_edit(
+        writer,
+        path=version["record_path"],
+        revision=version["revision"],
+        field_updates={"tags": [*version["tags"], "auto-edit"]},
+    )
+    assert edited["status"] == "committed"
+    assert edited["replayed"] is False
+    assert edited["commit_sha"] == git(root, "rev-parse", "HEAD")
+    edit_request_id = edited["request_id"]
+    assert isinstance(edit_request_id, str) and edit_request_id
+    assert edit_request_id.isascii() and len(edit_request_id) <= 256
+    assert edit_request_id != save_request_id
+    assert "auto-edit" in json.loads(
+        (root / saved["metadata_path"]).read_text()
+    )["tags"]
+
+
+@pytest.mark.parametrize("bad", ["", "   ", "x" * 257])
+def test_invalid_explicit_request_id_is_rejected(writer, bad):
+    root = writer.index.library_root
+    before = git(root, "rev-parse", "HEAD")
+    with pytest.raises(ToolError) as failure:
+        annex_lib_save(writer, metadata=paper(), request_id=bad)
+    assert failure.value.code == "invalid_argument"
+
+    work = annex_lib_search(writer, doi=ARXIV_DOI)["works"][0]
+    version = next(
+        version for version in work["versions"] if version["entry_id"] == ARXIV_ENTRY_ID
+    )
+    with pytest.raises(ToolError) as failure:
+        annex_lib_edit(
+            writer,
+            path=ARXIV_ENTRY_ID,
+            revision=version["revision"],
+            field_updates={"tags": [*version["tags"], "bad-request-id"]},
+            request_id=bad,
+        )
+    assert failure.value.code == "invalid_argument"
+    assert git(root, "rev-parse", "HEAD") == before

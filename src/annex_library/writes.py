@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -135,13 +136,17 @@ def execute_write(
     payload: dict,
     prepare: Callable[[Path], WritePlan],
 ) -> dict:
-    if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256:
-        raise WriteError("invalid_argument", "A nonempty request_id of at most 256 characters is required")
+    if request_id is None:
+        effective_request_id = f"auto-{uuid.uuid4()}"
+    else:
+        if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 256:
+            raise WriteError("invalid_argument", "A nonempty request_id of at most 256 characters is required")
+        effective_request_id = request_id
     root = manager.index.library_root
     git_dir = Path(os.fsdecode(_git(root, "rev-parse", "--absolute-git-dir").stdout.rstrip(b"\r\n")))
     if _git(root, "rev-parse", "--show-prefix").stdout.strip():
         raise WriteError("invalid_argument", "Archive writes require the root of a Git checkout")
-    request_key = hashlib.sha256(request_id.encode()).hexdigest()
+    request_key = hashlib.sha256(effective_request_id.encode()).hexdigest()
     try:
         payload_digest = hashlib.sha256(_json({"operation": operation, **payload})).hexdigest()
     except (ValueError, TypeError) as exc:
@@ -154,7 +159,11 @@ def execute_write(
                 with manager._lock:
                     replay = _committed(root, request_key, payload_digest)
                     if replay is not None:
-                        return _publish(manager, replay, replayed=True)
+                        return _publish(
+                            manager,
+                            {"request_id": effective_request_id, **replay},
+                            replayed=True,
+                        )
                     if any((git_dir / name).exists() for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")):
                         raise WriteError("conflict", "Finish the active Git operation before writing the archive")
                     if _git(root, "ls-files", "--unmerged").stdout:
@@ -162,9 +171,22 @@ def execute_write(
                     plan = prepare(root)
                     if not plan.records and not plan.attachments and not plan.texts:
                         manager.refresh_now()
-                        return {"status": "unchanged", "commit_sha": None, **plan.locator}
+                        return {
+                            "status": "unchanged",
+                            "commit_sha": None,
+                            "request_id": effective_request_id,
+                            **plan.locator,
+                        }
                     sha = _commit(root, plan, operation, request_key, payload_digest)
-                    return _publish(manager, {"commit_sha": sha, **plan.locator}, replayed=False)
+                    return _publish(
+                        manager,
+                        {
+                            "commit_sha": sha,
+                            "request_id": effective_request_id,
+                            **plan.locator,
+                        },
+                        replayed=False,
+                    )
 
 
 def _commit(root: Path, plan: WritePlan, operation: str, request_key: str, payload: str) -> str:

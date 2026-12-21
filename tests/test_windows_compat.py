@@ -271,6 +271,7 @@ def test_execute_write_strips_crlf_from_git_dir(monkeypatch, tmp_path):
     assert result == {
         "status": "unchanged",
         "commit_sha": None,
+        "request_id": "request-1",
         "entry_id": "probe",
     }
     assert prepare_roots == [root]

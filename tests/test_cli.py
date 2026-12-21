@@ -437,21 +437,62 @@ def test_operation_errors_are_json_and_exit_1(fixture_library, tmp_path, capsys)
     assert payload["error"]["code"] == "invalid_argument"
 
 
-def test_missing_request_id_is_an_operation_error(cli_clone, tmp_path, capsys):
-    code = cli.main(
-        [
-            "save",
-            "--metadata",
-            json.dumps({"collection": "Misc", "body": "note"}),
-            "--library",
-            str(cli_clone),
-            "--index",
-            str(tmp_path / "cli.sqlite3"),
-        ]
+def test_omitted_request_id_is_auto_generated(cli_clone, tmp_path, capsys):
+    metadata = {
+        "collection": "Misc",
+        "title": "CLI auto request",
+        "body": "# CLI auto request\n",
+        "source": "cli",
+        "url": "https://example.test/auto",
+        "published": "2026-12-09",
+        "captured": "2026-12-09",
+        "tags": ["cli"],
+    }
+    code, saved = _run(
+        capsys,
+        "save",
+        "--metadata",
+        json.dumps(metadata),
+        "--library",
+        str(cli_clone),
+        "--index",
+        str(tmp_path / "cli.sqlite3"),
     )
-    payload = json.loads(capsys.readouterr().out)
-    assert code == 1
-    assert payload["error"]["code"] == "invalid_argument"
+    assert code == 0
+    assert saved["status"] == "committed"
+    request_id = saved["request_id"]
+    assert isinstance(request_id, str) and request_id
+    assert request_id.isascii() and len(request_id) <= 256
+
+
+def test_blank_request_id_is_an_operation_error(cli_clone, tmp_path, capsys):
+    metadata = {
+        "collection": "Misc",
+        "title": "CLI blank request",
+        "body": "# CLI blank request\n",
+        "source": "cli",
+        "url": "https://example.test/blank",
+        "published": "2026-12-09",
+        "captured": "2026-12-09",
+        "tags": ["cli"],
+    }
+    for blank in ("", "   "):
+        code = cli.main(
+            [
+                "save",
+                "--metadata",
+                json.dumps(metadata),
+                "--request-id",
+                blank,
+                "--library",
+                str(cli_clone),
+                "--index",
+                str(tmp_path / "cli.sqlite3"),
+            ]
+        )
+        payload = json.loads(capsys.readouterr().out)
+        assert code == 1
+        assert payload["error"]["code"] == "invalid_argument"
 
 
 def test_version_prints_the_package_version(capsys):

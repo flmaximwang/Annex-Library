@@ -275,7 +275,7 @@ TOOLS: tuple[ToolSpec, ...] = (
                 "request_id",
                 "string",
                 nullable=True,
-                description="Idempotency key for replay-safe retries.",
+                description="Idempotency key for replay-safe retries (auto-generated when omitted).",
             ),
         ),
         handler=annex_lib_tag,
@@ -343,7 +343,7 @@ TOOLS: tuple[ToolSpec, ...] = (
             Param(
                 "request_id",
                 "string",
-                description="Idempotency key for replay-safe retries.",
+                description="Idempotency key for replay-safe retries (auto-generated when omitted).",
                 nullable=True,
             ),
             Param(
@@ -367,7 +367,7 @@ TOOLS: tuple[ToolSpec, ...] = (
             Param(
                 "request_id",
                 "string",
-                description="Idempotency key for replay-safe retries.",
+                description="Idempotency key for replay-safe retries (auto-generated when omitted).",
                 nullable=True,
             ),
         ),

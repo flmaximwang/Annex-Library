@@ -313,6 +313,15 @@ TOOLS: tuple[ToolSpec, ...] = (
                 description="Path relative to the checkout; omit to check the whole checkout.",
                 nullable=True,
             ),
+            Param(
+                "as_of",
+                "string",
+                nullable=True,
+                description=(
+                    "Reference ISO date (YYYY-MM-DD, defaults to today UTC) for "
+                    "date-based checks such as expired quotes."
+                ),
+            ),
         ),
         handler=annex_lib_check,
     ),

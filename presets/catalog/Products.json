@@ -7,7 +7,8 @@
     "category": "^(reagent|consumable|instrument|equipment|software|cloud|service|hardware|electronics|other)$",
     "captured": "YYYY-MM-dd",
     "verified": "YYYY-MM-dd",
-    "quoted": "YYYY-MM-dd"
+    "quoted": "YYYY-MM-dd",
+    "valid_until": "YYYY-MM-dd"
   },
   "collections": {
     "Products": {

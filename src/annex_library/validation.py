@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 from collections import defaultdict
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .catalog import (
@@ -39,6 +42,16 @@ BOOK_OPTIONAL_STRINGS = {
 
 _LIST_FIELDS = frozenset({"tags", "authors"})
 _OBJECT_FIELDS = frozenset({"sources"})
+_ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+_QUOTE_REQUIRED_FIELDS = (
+    ("currency", "a 3-letter uppercase ISO 4217 code such as 'CNY' or 'USD'"),
+    ("unit_price", "a non-negative finite number"),
+    ("spec", "a nonempty string"),
+    ("tax_included", "a boolean (true or false)"),
+    ("quoted_date", "a valid YYYY-MM-DD ISO date"),
+    ("source", "a nonempty string"),
+)
 _SCALAR_FIELDS = (
     frozenset(
         {
@@ -70,6 +83,142 @@ def issue(path: str, rule: str, message: str, repair: str, *, severity: str = "e
     return {"path": path, "rule": rule, "severity": severity, "message": message, "repair": repair}
 
 
+def parse_strict_iso_date(value: object) -> date | None:
+    """Return ``value`` as a calendar date only when it is exactly ``YYYY-MM-DD``."""
+    if not isinstance(value, str) or not _ISO_DATE_RE.fullmatch(value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def effective_as_of(as_of: date | str | None) -> date:
+    """Resolve the reference date for date-based checks (today UTC by default)."""
+    if as_of is None:
+        return datetime.now(timezone.utc).date()
+    if isinstance(as_of, datetime):
+        return as_of.date()
+    if isinstance(as_of, date):
+        return as_of
+    parsed = parse_strict_iso_date(as_of)
+    if parsed is None:
+        raise ValueError(f"as_of must be a valid YYYY-MM-DD ISO date, got {as_of!r}")
+    return parsed
+
+
+def _validate_quotes(fields: dict, report, as_of: date) -> None:
+    """Validate the optional standard ``quotes`` array and flag expired quotes."""
+    if "quotes" in fields:
+        quotes = fields["quotes"]
+        if not isinstance(quotes, list):
+            report(
+                "metadata.quotes.invalid",
+                "quotes must be a JSON list of quote objects",
+                f"Write quotes as a JSON array of quote objects in {METADATA_NAME}.",
+            )
+        else:
+            for index, quote in enumerate(quotes):
+                if not isinstance(quote, dict):
+                    report(
+                        "metadata.quotes.invalid",
+                        f"quotes[{index}] must be a JSON object",
+                        f"Store quotes[{index}] as a quote object in {METADATA_NAME}.",
+                    )
+                    continue
+
+                quote_valid = True
+
+                def invalid_quote(field: str, expected: str) -> None:
+                    nonlocal quote_valid
+                    quote_valid = False
+                    if field in quote:
+                        detail = f"; got {quote[field]!r}"
+                    else:
+                        detail = " (missing)"
+                    report(
+                        "metadata.quotes.invalid",
+                        f"quotes[{index}].{field} must be {expected}{detail}",
+                        f"Set quotes[{index}].{field} to {expected} in {METADATA_NAME}.",
+                    )
+
+                for field, expected in _QUOTE_REQUIRED_FIELDS:
+                    value = quote.get(field)
+                    if field == "currency":
+                        if not isinstance(value, str) or not _CURRENCY_RE.fullmatch(value):
+                            invalid_quote(field, expected)
+                    elif field == "unit_price":
+                        if (
+                            isinstance(value, bool)
+                            or not isinstance(value, (int, float))
+                            or not math.isfinite(value)
+                            or value < 0
+                        ):
+                            invalid_quote(field, expected)
+                    elif field == "spec" or field == "source":
+                        if not isinstance(value, str) or not value.strip():
+                            invalid_quote(field, expected)
+                    elif field == "tax_included":
+                        if not isinstance(value, bool):
+                            invalid_quote(field, expected)
+                    elif field == "quoted_date":
+                        if parse_strict_iso_date(value) is None:
+                            invalid_quote(field, expected)
+
+                quoted_date = parse_strict_iso_date(quote.get("quoted_date"))
+                valid_until: date | None = None
+                if "valid_until" in quote and quote["valid_until"] is not None:
+                    raw_valid_until = quote["valid_until"]
+                    valid_until = parse_strict_iso_date(raw_valid_until)
+                    if valid_until is None:
+                        invalid_quote("valid_until", "a valid YYYY-MM-DD ISO date")
+                    elif quoted_date is not None and valid_until < quoted_date:
+                        quote_valid = False
+                        report(
+                            "metadata.quotes.invalid",
+                            (
+                                f"quotes[{index}].valid_until {raw_valid_until} is before "
+                                f"quoted_date {quote['quoted_date']}"
+                            ),
+                            (
+                                f"Set quotes[{index}].valid_until on or after "
+                                f"quotes[{index}].quoted_date in {METADATA_NAME}."
+                            ),
+                        )
+
+                if quote_valid and valid_until is not None and valid_until < as_of:
+                    report(
+                        "metadata.quotes.expired",
+                        (
+                            f"quotes[{index}] expired: {quote['spec']} at "
+                            f"{quote['unit_price']} {quote['currency']} from {quote['source']} "
+                            f"has valid_until {quote['valid_until']}, before as_of {as_of.isoformat()}"
+                        ),
+                        "Request an updated quote or update valid_until in metadata.json.",
+                        severity="warning",
+                    )
+
+    if "valid_until" in fields and fields["valid_until"] is not None:
+        raw_valid_until = fields["valid_until"]
+        parsed_valid_until = parse_strict_iso_date(raw_valid_until)
+        if parsed_valid_until is None:
+            report(
+                "metadata.quotes.invalid",
+                f"valid_until must be a valid YYYY-MM-DD ISO date; got {raw_valid_until!r}",
+                f"Set valid_until in {METADATA_NAME} to a valid YYYY-MM-DD ISO date.",
+            )
+        elif parsed_valid_until < as_of:
+            report(
+                "metadata.quotes.expired",
+                (
+                    f"Top-level valid_until {raw_valid_until} has expired as of "
+                    f"{as_of.isoformat()}"
+                ),
+                "Request an updated quote or update valid_until in metadata.json.",
+                severity="warning",
+            )
+
+
 def validate_metadata(
     bundle_rel: str,
     collection: str,
@@ -77,12 +226,14 @@ def validate_metadata(
     *,
     spec: CatalogSpec | None = None,
     metadata_path: str | None = None,
+    as_of: date | str | None = None,
 ) -> list[dict]:
     """Validate one bundle's ``metadata.json`` object against ``spec``."""
     problems: list[dict] = []
     if spec is None:
         raise ValueError("spec is required")
     target = metadata_path or f"{bundle_rel}/{METADATA_NAME}"
+    effective_date = effective_as_of(as_of)
 
     def report(rule: str, message: str, fix: str, *, severity: str = "error") -> None:
         problems.append(issue(target, rule, message, fix, severity=severity))
@@ -190,6 +341,8 @@ def validate_metadata(
                 f"Set {field_name} in {METADATA_NAME} to match {rule.to_json()!r}.",
             )
 
+    _validate_quotes(fields, report, effective_date)
+
     problems.extend(
         get_classification(col_spec.classification).validate_entry(
             bundle_rel, fields, col_spec, metadata_path=target
@@ -199,8 +352,14 @@ def validate_metadata(
     return problems
 
 
-def check_catalog(root: Path, spec: CatalogSpec | None = None) -> tuple[set[str], list[dict]]:
+def check_catalog(
+    root: Path,
+    spec: CatalogSpec | None = None,
+    *,
+    as_of: date | str | None = None,
+) -> tuple[set[str], list[dict]]:
     spec = spec or load_spec(root)
+    effective_date = effective_as_of(as_of)
     files, _ = catalog_snapshot(root, spec=spec)
     scanner = Scanner(root, spec=spec)
     scan = scanner.scan(files)
@@ -260,6 +419,7 @@ def check_catalog(root: Path, spec: CatalogSpec | None = None) -> tuple[set[str]
                 loaded,
                 spec=spec,
                 metadata_path=meta_path,
+                as_of=effective_date,
             )
         )
 

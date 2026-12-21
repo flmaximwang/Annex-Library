@@ -12,7 +12,7 @@ from .metadata_extract import extract_metadata
 from .normalize import clean_tag, parse_iso_date, validate_tag_syntax
 from .refresh import IndexManager
 from .spec import SpecError, load_spec
-from .validation import check_catalog
+from .validation import check_catalog, parse_strict_iso_date
 from .writes import WriteError, edit_record, save_record, tag_records
 
 TOOL_SEARCH = "annex-lib-search"
@@ -344,16 +344,29 @@ def annex_lib_locate_attachments(
     }
 
 
-def annex_lib_check(manager: IndexManager, *, path: str | None = None) -> dict:
+def annex_lib_check(
+    manager: IndexManager,
+    *,
+    path: str | None = None,
+    as_of: str | None = None,
+) -> dict:
     selected = PurePosixPath(path or ".")
     if selected.is_absolute() or ".." in selected.parts or "\x00" in str(selected):
         raise ToolError("path must be relative to the Library checkout", code="invalid_argument")
+    parsed_as_of = None
+    if as_of is not None:
+        parsed_as_of = parse_strict_iso_date(as_of)
+        if parsed_as_of is None:
+            raise ToolError(
+                f"as_of must be a valid YYYY-MM-DD ISO date, got {as_of!r}",
+                code="invalid_argument",
+            )
     root = manager.index.library_root
     try:
         spec = load_spec(root)
     except SpecError as exc:
         raise ToolError(str(exc), code="invalid_config") from exc
-    files, diagnostics = check_catalog(root, spec=spec)
+    files, diagnostics = check_catalog(root, spec=spec, as_of=parsed_as_of)
     prefix = selected.as_posix()
     if prefix != ".":
         if not (root / selected).exists() and not any(

@@ -415,6 +415,40 @@ Clients use `http://127.0.0.1:8765/mcp` for the first Library and
 plist to a second label (for example
 `com.annex-library.mcp-research.plist`) with its own `Label`, `--port 8766`,
 `--library`, `--index`, and log paths, then bootstrap that plist the same way.
-Do not point two servers at the same index path; give each service its own
-`--index` and, if you use authentication, its own token file or environment
-file.
+Never point services for two *different* Library roots at the same index path;
+give each Library its own `--index` and, if you use authentication, its own
+token file or environment file. Multiple processes serving the *same* checkout
+can share its index path; see the next section.
+
+## Multi-process SQLite sharing and polling lag
+
+Several processes can serve the **same** Library checkout at once, for example
+a persistent HTTP `annex-library-mcp` server, one or more stdio
+`annex-library-mcp` processes, and `annex-lib` CLI invocations. When they
+resolve to the same index path (the default for a shared `--library` checkout),
+they safely share the per-library SQLite index: writes serialize through the
+cross-process file lock, SQLite runs in WAL mode, and index rebuilds take the
+index write lock. The process that performs a write refreshes the index
+immediately.
+
+Visibility of writes in *other* processes differs by process type:
+
+- **Long-running MCP servers** run a background refresh watchdog with a
+  **2-second** polling interval (`poll_interval = 2.0` s) and serve their cached
+  snapshot between polls. A write made through another MCP process, a CLI
+  invocation, or `git pull` therefore appears immediately in the writing process
+  and in subsequent CLI calls, but another running MCP server (for example HTTP
+  vs. stdio) can lag by up to about 2 seconds until its next watchdog poll.
+- **One-shot CLI invocations** (`annex-lib ...`) run with `watch=False` and call
+  `ensure_fresh()` before querying, so they check for updated work on demand
+  instead of waiting for a background poll.
+- **With `--no-watch` or `ANNEX_LIBRARY_WATCH=0`**, an MCP server also runs with
+  `watch=False`: there is no background watchdog thread, and `ensure_fresh()`
+  performs the on-demand freshness check once at least
+  `check_interval = 0.5` s has elapsed since the last check (queries within that
+  window reuse the current snapshot).
+
+For immediate cross-client read-after-write visibility, prefer routing clients
+to one persistent HTTP server per checkout. Keep separate `--index` paths only
+for *different* Library checkouts; never share one index path across two
+different Library roots.

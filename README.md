@@ -165,6 +165,17 @@ The main options are `--transport {stdio,http,streamable-http}` /
 `1800.0` seconds), and `--allow-remote-no-auth`. The existing `--library`,
 `--index`, and `--no-watch` flags still apply.
 
+Multiple MCP processes serving the same Library checkout (for example, a
+persistent HTTP server together with stdio sessions and `annex-lib` CLI calls)
+safely share the per-library SQLite index through WAL mode and cross-process
+locking, but long-running MCP servers refresh on a 2-second background watchdog
+(`poll_interval = 2.0` s). Writes are visible immediately in the writing process
+and in subsequent CLI invocations, while another running MCP process can lag by
+up to about 2 seconds; `--no-watch` / `ANNEX_LIBRARY_WATCH=0` instead uses the
+on-demand check in `ensure_fresh()` (`check_interval = 0.5` s). See
+[`docs/PERSISTENT-SERVER.md`](docs/PERSISTENT-SERVER.md) for details and
+guidance.
+
 The server binds loopback by default, and binding a non-loopback host without a
 token is refused (exit code 2) unless `--allow-remote-no-auth` is explicitly
 passed. Because `annex-lib-save`, `annex-lib-edit`, and `annex-lib-tag`

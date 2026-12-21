@@ -191,8 +191,9 @@ TOOLS: tuple[ToolSpec, ...] = (
         title="List hierarchical tags and counts",
         description=(
             "List the hierarchical tag tree with direct and subtree entry counts. Tags use '/' "
-            "separators; set prefix to limit the result to the subtree rooted at that tag and "
-            "collection to filter by collection."
+            "separators; set prefix to limit the result to the subtree rooted at that tag "
+            "(a trailing '/' is accepted, so 'topic/' is treated as 'topic') and collection to "
+            "filter by collection."
         ),
         schema_name="tags_tool",
         params=(
@@ -200,7 +201,10 @@ TOOLS: tuple[ToolSpec, ...] = (
                 "prefix",
                 "string",
                 nullable=True,
-                description="Filter to the tag subtree rooted at this prefix.",
+                description=(
+                    "Filter to the tag subtree rooted at this prefix. A single trailing '/' "
+                    "is accepted (e.g. 'topic/' is treated as 'topic')."
+                ),
             ),
             Param(
                 "collection",

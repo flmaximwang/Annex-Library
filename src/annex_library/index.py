@@ -1026,10 +1026,15 @@ def list_tags(
     cleaned_prefix: str | None = None
     prefix_key: tuple[str, ...] | None = None
     if prefix:
+        normalized_prefix = prefix.strip()
+        if normalized_prefix.endswith("/"):
+            normalized_prefix = normalized_prefix[:-1]
+        normalized_prefix = normalized_prefix.strip()
+        candidate = normalized_prefix if normalized_prefix else prefix.strip()
         cleaned_prefix = (
-            clean_tag(prefix) if validate_tag_syntax(prefix) is None else prefix.strip()
+            clean_tag(candidate) if validate_tag_syntax(candidate) is None else candidate.strip()
         )
-        prefix_key = tuple(normalize_tag(prefix).split("/"))
+        prefix_key = tuple(normalize_tag(candidate).split("/"))
 
     if prefix_key is not None:
         if prefix_key in nodes:

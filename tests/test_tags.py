@@ -606,10 +606,105 @@ def test_annex_lib_tags_returns_payload_and_rejects_invalid_prefix(tag_manager) 
     assert collection["collection"] == "DOI"
     assert "Projects" not in {item["tag"] for item in collection["tags"]}
 
-    for bad in ("", "   ", "/leading", "trailing/", "a//b", "a\\b", "a\x00b"):
+    for bad in (
+        "",
+        "   ",
+        "/",
+        "/leading",
+        "trailing//",
+        "a//b",
+        "a/ /b",
+        "a\\b",
+        "a\x00b",
+    ):
         with pytest.raises(ToolError) as failure:
             annex_lib_tags(tag_manager, prefix=bad)
         assert failure.value.code == "invalid_argument"
+
+
+def test_annex_lib_tags_accepts_single_trailing_slash_prefix(tag_manager) -> None:
+    plain = annex_lib_tags(tag_manager, prefix="Projects")
+    trailing = annex_lib_tags(tag_manager, prefix="Projects/")
+
+    assert trailing["prefix"] == "Projects"
+    for field in ("tree", "tags", "total_unique_tags", "total_tagged_entries"):
+        assert trailing[field] == plain[field]
+
+    nested = annex_lib_tags(tag_manager, prefix="Projects/4N课题")
+    for prefix in ("Projects/4N课题/", "  Projects / 4N课题 /  "):
+        payload = annex_lib_tags(tag_manager, prefix=prefix)
+        assert payload["prefix"] == "Projects/4N课题"
+        for field in ("tree", "tags", "total_unique_tags", "total_tagged_entries"):
+            assert payload[field] == nested[field]
+
+
+def test_list_tags_accepts_single_trailing_slash_prefix(tag_manager) -> None:
+    with tag_manager.index.reading():
+        plain = list_tags(tag_manager.index, prefix="projects / 4n课题")
+        trailing = list_tags(tag_manager.index, prefix="projects / 4n课题/")
+
+    assert trailing["prefix"] == "projects/4n课题"
+    for field in ("tree", "tags", "total_unique_tags", "total_tagged_entries"):
+        assert trailing[field] == plain[field]
+
+
+def test_cli_tags_accepts_trailing_slash_prefix(
+    tag_library: Path, tmp_path: Path, capsys
+) -> None:
+    index_path = tmp_path / "cli-tags-slash.sqlite3"
+
+    code = cli.main(
+        [
+            "tags",
+            "--prefix",
+            "Projects/",
+            "--library",
+            str(tag_library),
+            "--index",
+            str(index_path),
+        ]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["prefix"] == "Projects"
+    assert payload["total_unique_tags"] == 6
+    assert payload["total_tagged_entries"] == 4
+    assert [node["path"] for node in payload["tree"]] == ["Projects"]
+
+    code = cli.main(
+        [
+            "tags",
+            "--prefix",
+            "Projects/",
+            "--fmt",
+            "tree",
+            "--library",
+            str(tag_library),
+            "--index",
+            str(index_path),
+        ]
+    )
+    assert code == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Projects (total: 4, direct: 1)",
+        "  4N课题 (total: 3, direct: 2)",
+        "    Sub (total: 1, direct: 1)",
+        "  A (total: 2, direct: 2)",
+        "  B (total: 1, direct: 0)",
+        "    Deep (total: 1, direct: 1)",
+    ]
+
+
+def test_malformed_prefixes_still_rejected(tag_manager) -> None:
+    for prefix in ("/", "/Projects", "Projects//", "Projects/ /"):
+        with pytest.raises(ToolError) as failure:
+            annex_lib_tags(tag_manager, prefix=prefix)
+        assert failure.value.code == "invalid_argument"
+
+
+def test_validate_tag_syntax_still_rejects_trailing_slash() -> None:
+    assert validate_tag_syntax("trailing/") is not None
+    assert validate_tag_syntax("Projects/") is not None
 
 
 def test_cli_tags_json_and_tree_formats(tag_library: Path, tmp_path: Path, capsys) -> None:

@@ -251,6 +251,9 @@ def annex_lib_tags(
         if not isinstance(prefix, str):
             raise ToolError(f"invalid tag {prefix!r}: tag must be a string", code="invalid_argument")
         stripped = prefix.strip()
+        if stripped.endswith("/"):
+            stripped = stripped[:-1]
+        stripped = stripped.strip()
         reason = validate_tag_syntax(stripped)
         if reason is not None:
             raise ToolError(f"invalid tag {stripped!r}: {reason}", code="invalid_argument")

@@ -14,7 +14,8 @@ import tempfile
 import threading
 import unicodedata
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
@@ -130,6 +131,23 @@ def _write_thread_lock(path: Path) -> threading.RLock:
         return lock
 
 
+@contextmanager
+def archive_write_lock(root: Path) -> Iterator[Path]:
+    """Serialize archive-mutating Git/git-annex work across threads/processes.
+
+    Yields the checkout's absolute ``git_dir``. Callers must not hold
+    ``IndexManager._lock`` while doing network I/O inside this lock.
+    """
+    git_dir = Path(
+        os.fsdecode(_git(root, "rev-parse", "--absolute-git-dir").stdout.rstrip(b"\r\n"))
+    )
+    lock_path = git_dir / "annex-library-write.lock"
+    with _write_thread_lock(lock_path):
+        with lock_path.open("a+b") as lock:
+            with exclusive_file_lock(lock):
+                yield git_dir
+
+
 def _require_archive_root(root: Path) -> None:
     if _git(root, "rev-parse", "--show-prefix").stdout.strip():
         raise WriteError("invalid_argument", "Archive writes require the root of a Git checkout")
@@ -172,6 +190,21 @@ def _validate_sync_args(remote: str | None, direction: object, content: object) 
 def _list_remotes(root: Path) -> list[str]:
     output = _git(root, "remote").stdout.decode("utf-8", errors="replace")
     return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def _remote_exists(root: Path, remote: str) -> bool:
+    """Recognize standard Git remotes and git-annex special remotes."""
+    if remote in _list_remotes(root):
+        return True
+    if _git(root, "remote", "get-url", "--", remote, check=False).returncode == 0:
+        return True
+    for key in (
+        f"remote.{remote}.url",
+        f"remote.{remote}.annex-uuid",
+    ):
+        if _git(root, "config", "--get", key, check=False).returncode == 0:
+            return True
+    return False
 
 
 def _annex_initialized(root: Path, git_dir: Path) -> bool:
@@ -227,13 +260,26 @@ def _sync_annex(
     direction: str,
     content: bool,
 ) -> None:
-    suffix = ["--content" if content else "--no-content"]
-    if remote is not None:
-        suffix.append(remote)
     if direction in {"pull", "both"}:
-        _run_sync_git(root, "annex", "pull", *suffix)
+        pull_args = ["annex", "pull", "--no-content"]
+        if remote is not None:
+            pull_args.append(remote)
+        # Never ``annex pull --content``: on a repo with local ``wanted``
+        # settings it can drop local PDFs while switching to pointer files.
+        _run_sync_git(root, *pull_args)
+        if content:
+            get_args = ["annex", "get"]
+            wanted = _git(root, "annex", "wanted", "here", check=False)
+            if wanted.returncode == 0 and wanted.stdout.strip():
+                get_args.append("--auto")
+            if remote is not None:
+                get_args.extend(["--from", remote])
+            _run_sync_git(root, *get_args)
     if direction in {"push", "both"}:
-        _run_sync_git(root, "annex", "push", *suffix)
+        push_args = ["annex", "push", "--content" if content else "--no-content"]
+        if remote is not None:
+            push_args.append(remote)
+        _run_sync_git(root, *push_args)
 
 
 def _sync_plain_git(
@@ -273,6 +319,36 @@ def _sync_plain_git(
     return target_remote
 
 
+def _needs_refresh_after_sync(
+    manager: IndexManager,
+    result: dict,
+    *,
+    direction: str,
+) -> bool:
+    if direction in {"pull", "both"} or result.get("updated"):
+        return True
+    try:
+        return manager.is_stale()
+    except Exception:
+        return True
+
+
+def _refresh_after_sync(
+    manager: IndexManager,
+    result: dict,
+    *,
+    direction: str,
+) -> dict:
+    if not _needs_refresh_after_sync(manager, result, direction=direction):
+        return result
+    try:
+        manager.refresh_now()
+    except Exception as exc:
+        result["status"] = "synced_index_pending"
+        result["index_error"] = str(exc)
+    return result
+
+
 def _sync_locked(
     manager: IndexManager,
     root: Path,
@@ -285,8 +361,7 @@ def _sync_locked(
 ) -> dict:
     remotes = _list_remotes(root)
     if remote is not None:
-        exists = _git(root, "remote", "get-url", "--", remote, check=False)
-        if exists.returncode:
+        if not _remote_exists(root, remote):
             raise WriteError("not_found", f"No such Git remote: {remote}")
     elif not remotes:
         raise WriteError(
@@ -321,18 +396,7 @@ def _sync_locked(
         "updated": changed,
     }
     if refresh_index:
-        should_refresh = direction in {"pull", "both"} or changed
-        if not should_refresh:
-            try:
-                should_refresh = manager.is_stale()
-            except Exception:
-                should_refresh = True
-        if should_refresh:
-            try:
-                manager.refresh_now()
-            except Exception as exc:
-                result["status"] = "synced_index_pending"
-                result["index_error"] = str(exc)
+        _refresh_after_sync(manager, result, direction=direction)
     return result
 
 
@@ -346,24 +410,21 @@ def sync_archive(
     """Synchronize the Library checkout with configured Git/git-annex remotes."""
     _validate_sync_args(remote, direction, content)
     root = manager.index.library_root
-    git_dir = Path(
-        os.fsdecode(_git(root, "rev-parse", "--absolute-git-dir").stdout.rstrip(b"\r\n"))
-    )
     _require_archive_root(root)
-    lock_path = git_dir / "annex-library-write.lock"
-    with _write_thread_lock(lock_path):
-        with lock_path.open("a+b") as lock:
-            with exclusive_file_lock(lock):
-                with manager._lock:
-                    _require_idle_git(root, git_dir)
-                    return _sync_locked(
-                        manager,
-                        root,
-                        git_dir,
-                        remote=remote,
-                        direction=direction,
-                        content=content,
-                    )
+    with archive_write_lock(root) as git_dir:
+        _require_idle_git(root, git_dir)
+        result = _sync_locked(
+            manager,
+            root,
+            git_dir,
+            remote=remote,
+            direction=direction,
+            content=content,
+            refresh_index=False,
+        )
+    # Refresh outside the archive lock (and without manager._lock held during
+    # network I/O) so concurrent search/status requests stay responsive.
+    return _refresh_after_sync(manager, result, direction=direction)
 
 
 def _auto_push(manager: IndexManager, root: Path, git_dir: Path, result: dict) -> dict:
@@ -403,7 +464,6 @@ def execute_write(
             raise WriteError("invalid_argument", "A nonempty request_id of at most 256 characters is required")
         effective_request_id = request_id
     root = manager.index.library_root
-    git_dir = Path(os.fsdecode(_git(root, "rev-parse", "--absolute-git-dir").stdout.rstrip(b"\r\n")))
     _require_archive_root(root)
     request_key = hashlib.sha256(effective_request_id.encode()).hexdigest()
     try:
@@ -411,41 +471,42 @@ def execute_write(
     except (ValueError, TypeError) as exc:
         raise WriteError("invalid_argument", "The request must contain JSON-compatible values") from exc
 
-    lock_path = git_dir / "annex-library-write.lock"
-    with _write_thread_lock(lock_path):
-        with lock_path.open("a+b") as lock:
-            with exclusive_file_lock(lock):
-                with manager._lock:
-                    replay = _committed(root, request_key, payload_digest)
-                    if replay is not None:
-                        return _publish(
-                            manager,
-                            {"request_id": effective_request_id, **replay},
-                            replayed=True,
-                        )
-                    _require_idle_git(root, git_dir)
-                    plan = prepare(root)
-                    if not plan.records and not plan.attachments and not plan.texts:
-                        manager.refresh_now()
-                        return {
-                            "status": "unchanged",
-                            "commit_sha": None,
-                            "request_id": effective_request_id,
-                            **plan.locator,
-                        }
-                    sha = _commit(root, plan, operation, request_key, payload_digest)
-                    committed = _publish(
-                        manager,
-                        {
-                            "commit_sha": sha,
-                            "request_id": effective_request_id,
-                            **plan.locator,
-                        },
-                        replayed=False,
-                    )
-                    if getattr(manager, "auto_push", False):
-                        return _auto_push(manager, root, git_dir, committed)
-                    return committed
+    with archive_write_lock(root) as git_dir:
+        with manager._lock:
+            replay = _committed(root, request_key, payload_digest)
+            if replay is not None:
+                return _publish(
+                    manager,
+                    {"request_id": effective_request_id, **replay},
+                    replayed=True,
+                )
+            _require_idle_git(root, git_dir)
+            plan = prepare(root)
+            if not plan.records and not plan.attachments and not plan.texts:
+                manager.refresh_now()
+                return {
+                    "status": "unchanged",
+                    "commit_sha": None,
+                    "request_id": effective_request_id,
+                    **plan.locator,
+                }
+            sha = _commit(root, plan, operation, request_key, payload_digest)
+            committed = _publish(
+                manager,
+                {
+                    "commit_sha": sha,
+                    "request_id": effective_request_id,
+                    **plan.locator,
+                },
+                replayed=False,
+            )
+        if getattr(manager, "auto_push", False):
+            committed = _auto_push(manager, root, git_dir, committed)
+    if committed.get("push", {}).get("status") != "pushed":
+        notify = getattr(manager, "notify_write", None)
+        if callable(notify):
+            notify()
+    return committed
 
 
 def _commit(root: Path, plan: WritePlan, operation: str, request_key: str, payload: str) -> str:

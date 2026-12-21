@@ -68,6 +68,121 @@ annex-library-mcp --transport http --library /path/to/Library \
 | `--library PATH` | `ANNEX_LIBRARY_ROOT` | none (required) | Existing flag; Library checkout path. |
 | `--index PATH` | `ANNEX_LIBRARY_INDEX` | user cache | Existing flag; SQLite index path, must live outside the checkout. |
 | `--no-watch` | `ANNEX_LIBRARY_WATCH=0` | watchdog on | Existing flag; disables the refresh watchdog. |
+| `--sync-interval SECONDS` | `ANNEX_LIBRARY_SYNC_INTERVAL` | disabled | Periodic background sync interval; `0` or unset disables. Negative values are rejected. |
+| `--sync-on-write` | `ANNEX_LIBRARY_SYNC_ON_WRITE` | off | Trigger an asynchronous debounced background sync after a committed HTTP write. |
+| `--sync-debounce SECONDS` | `ANNEX_LIBRARY_SYNC_DEBOUNCE` | `3.0` | Debounce delay after a write; must be non-negative and finite. |
+| `--sync-content-remote REMOTE` | `ANNEX_LIBRARY_SYNC_CONTENT_REMOTE` | none | git-annex remote for `git annex copy --to <remote> --auto`; validates remote names. |
+| `--sync-get` | `ANNEX_LIBRARY_SYNC_GET` | off | Run `git annex get --auto` during background sync to fetch local `wanted` content. |
+| `--budget-gib GIB` | `ANNEX_LIBRARY_BUDGET_GIB` | disabled | Local annex content budget in GiB; `0` or unset disables. Negative values are rejected. |
+| `--budget-interval SECONDS` | `ANNEX_LIBRARY_BUDGET_INTERVAL` | `900.0` | Seconds between disk budget checks; must be positive and finite. |
+| `--budget-mode {disk,content}` | `ANNEX_LIBRARY_BUDGET_MODE` | `disk` | `disk` counts unlocked worktree copies too; `content` counts annex objects only. |
+| `--budget-grace-days DAYS` | `ANNEX_LIBRARY_BUDGET_GRACE_DAYS` | `14.0` | Minimum age since first added to Git before a file is eligible for eviction. |
+| `--budget-require-remote REMOTE` | `ANNEX_LIBRARY_BUDGET_REQUIRE_REMOTE` | none | Require a remote copy (`--in=<remote>`) before local eviction; defaults to `--sync-content-remote`. |
+| `--budget-dry-run` | `ANNEX_LIBRARY_BUDGET_DRY_RUN` | off | Report planned evictions without dropping files. |
+
+All maintenance flags and `ANNEX_LIBRARY_*` maintenance variables apply
+**only** to persistent Streamable HTTP mode (`--transport http` /
+`streamable-http`). They are ignored by `stdio`, `--status`, `--rebuild`, and
+the `annex-lib` CLI, and maintenance never starts in those modes. Maintenance
+is off by default: the server starts no maintenance thread unless at least one
+of `--sync-interval`/`--sync-on-write` or `--budget-gib` is configured.
+
+## Background maintenance (opt-in)
+
+Persistent HTTP servers can keep a shared Library synchronized and keep local
+annex storage under a configured budget without committing catalog edits or
+dropping files unsafely. A single serialized background worker runs both sync
+and budget passes (never concurrently); when both are due, sync runs first.
+Startup delays are capped by the configured interval so server startup stays
+immediate.
+
+### Safe background sync
+
+Sync is triggered periodically (`--sync-interval`), after committed HTTP
+writes (`--sync-on-write`, coalescing rapid writes for `--sync-debounce`
+seconds), or both. Every pass:
+
+- Acquires the shared archive write lock (`annex-library-write.lock`) and does
+  not hold the catalog manager lock during Git/git-annex network I/O, so
+  concurrent `search`, attachment and `/status` requests stay responsive.
+- Never runs `git annex add` and never commits dirty or untracked worktree
+  files. Plain Git checkouts only use `git pull --ff-only` and `git push`.
+- On git-annex checkouts copies local content to `--sync-content-remote` with
+  `git annex copy --to <remote> --auto`, syncs Git and git-annex branches with
+  `git annex sync --no-commit --no-content`, and optionally fetches `wanted`
+  content with `git annex get --auto` when `--sync-get` is set.
+- Never calls `git annex pull --content`. Pulling always uses
+  `git annex pull --no-content` followed by a safe `git annex get` (with
+  `--auto` when `git annex wanted here` is non-empty, and `--from <remote>`
+  when a remote is specified), so local PDFs and other present files are never
+  dropped merely because local `wanted` settings exclude them.
+- Refreshes the index only when HEAD changed, content was fetched, or the index
+  is stale.
+
+### Safe local disk budget eviction
+
+When `--budget-gib` is set, each budget pass measures the local annex object
+store with a pure-Python walk that deduplicates hardlinks (and, in `disk`
+mode, includes unlocked worktree copies when `annex.thin` is false). If usage
+is at or below the budget, the pass is a no-op (`status: "within_budget"`).
+Otherwise it computes `usage_bytes - int(budget_bytes * 0.95)` (5% hysteresis)
+and evicts oldest-first with largest-size as the tie-breaker. Safety rules:
+
+- Only files with a verified second copy are candidates:
+  `git annex find --in=here --in=<effective budget remote>` when
+  `--budget-require-remote`/`--sync-content-remote` is set, otherwise
+  `git annex find --in=here --copies=2`. A file that exists only locally is
+  never dropped.
+- Protected document/code/image extensions are never dropped (`.md`,
+  `.markdown`, `.txt`, `.json`, `.yaml`, `.yml`, `.toml`, `.csv`, `.tsv`,
+  `.bib`, `.ris`, `.tex`, `.html`, `.htm`, `.xml`, `.ipynb`, `.py`, `.sh`,
+  `.js`, `.ts`, `.css`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`,
+  `.heic`).
+- Files first added to Git more recently than `--budget-grace-days` (or with
+  no discoverable first-added timestamp) are skipped.
+- Drops run in batches of 50 with `git annex drop -- <paths>` and never use
+  `--force`. Both locked symlinks and unlocked regular files are verified;
+  if git-annex dropped the object but left an unlocked full worktree copy, the
+  worktree is restored to the pointer blob from `git cat-file -p :<path>` and
+  `git update-index --refresh -- <path>` is run.
+- `--budget-dry-run` reports the same selected plan (counts and bytes) with
+  `status: "dry_run"` and drops nothing. After real drops the SQLite index is
+  refreshed so attachment `local_present`/`local_content` reflects the change
+  immediately.
+
+### `/status` maintenance fields
+
+When maintenance is attached (only in persistent HTTP mode with maintenance
+enabled), `GET /status` adds a `maintenance` object with `sync` and `budget`
+sections; without maintenance the payload shape is unchanged and the
+`maintenance` key is omitted. Each section includes `enabled`, `running`,
+its configuration (`interval`, `on_write`, `debounce`, `content_remote`,
+`get`; `budget_gib`, `interval`, `mode`, `grace_days`, `effective_remote`,
+`dry_run`), and the last run's `last_run_at` (UTC ISO timestamp),
+`last_status`, `last_error`, `last_duration_ms`, and `last_result`.
+
+```json
+{
+  "maintenance": {
+    "sync": {
+      "enabled": true,
+      "interval": 300.0,
+      "last_status": "synced",
+      "last_error": null
+    },
+    "budget": {
+      "enabled": true,
+      "budget_gib": 20.0,
+      "mode": "disk",
+      "last_status": "within_budget"
+    }
+  }
+}
+```
+
+Errors are reported to stderr as concise one-line messages and recorded in
+`last_error`; a failed sync or budget pass never crashes the maintenance
+worker or the HTTP server.
 
 ## Endpoints and session modes
 
@@ -249,6 +364,47 @@ launchctl bootout gui/$(id -u)/com.annex-library.mcp
 
 After editing the plist, run `launchctl bootout` followed by `launchctl
 bootstrap` if `kickstart -k` does not pick up the new definition.
+
+### LaunchAgent with background maintenance
+
+Add the maintenance arguments (or matching `ANNEX_LIBRARY_*` keys under
+`EnvironmentVariables`) to the same LaunchAgent, then bootstrap it again. For
+example, sync every 5 minutes and after writes, upload content to the `cos`
+remote, and keep local annex content under 20 GiB with a dry-run first:
+
+```xml
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/you/.local/bin/annex-library-mcp</string>
+        <string>--transport</string>
+        <string>http</string>
+        <string>--library</string>
+        <string>/Users/you/Library</string>
+        <string>--index</string>
+        <string>/Users/you/Library/Caches/annex-library/index-v1.sqlite3</string>
+        <string>--token-file</string>
+        <string>/Users/you/.config/annex-library/token</string>
+        <string>--sync-interval</string>
+        <string>300</string>
+        <string>--sync-on-write</string>
+        <string>--sync-debounce</string>
+        <string>5</string>
+        <string>--sync-content-remote</string>
+        <string>cos</string>
+        <string>--sync-get</string>
+        <string>--budget-gib</string>
+        <string>20</string>
+        <string>--budget-require-remote</string>
+        <string>cos</string>
+        <string>--budget-grace-days</string>
+        <string>14</string>
+        <string>--budget-dry-run</string>
+    </array>
+```
+
+Remove `--budget-dry-run` after inspecting `GET /status` and confirming the
+planned eviction counts/bytes are as expected. Maintenance only runs in
+persistent HTTP mode; the same flags are ignored by stdio and CLI commands.
 
 ## Linux Server persistence (`systemd` user service)
 

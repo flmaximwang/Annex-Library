@@ -28,6 +28,17 @@ ENV_HTTP_PATH = "ANNEX_LIBRARY_HTTP_PATH"
 ENV_TOKEN = "ANNEX_LIBRARY_TOKEN"
 ENV_STATELESS = "ANNEX_LIBRARY_STATELESS"
 ENV_AUTO_PUSH = "ANNEX_LIBRARY_AUTO_PUSH"
+ENV_SYNC_INTERVAL = "ANNEX_LIBRARY_SYNC_INTERVAL"
+ENV_SYNC_ON_WRITE = "ANNEX_LIBRARY_SYNC_ON_WRITE"
+ENV_SYNC_DEBOUNCE = "ANNEX_LIBRARY_SYNC_DEBOUNCE"
+ENV_SYNC_CONTENT_REMOTE = "ANNEX_LIBRARY_SYNC_CONTENT_REMOTE"
+ENV_SYNC_GET = "ANNEX_LIBRARY_SYNC_GET"
+ENV_BUDGET_GIB = "ANNEX_LIBRARY_BUDGET_GIB"
+ENV_BUDGET_INTERVAL = "ANNEX_LIBRARY_BUDGET_INTERVAL"
+ENV_BUDGET_MODE = "ANNEX_LIBRARY_BUDGET_MODE"
+ENV_BUDGET_GRACE_DAYS = "ANNEX_LIBRARY_BUDGET_GRACE_DAYS"
+ENV_BUDGET_REQUIRE_REMOTE = "ANNEX_LIBRARY_BUDGET_REQUIRE_REMOTE"
+ENV_BUDGET_DRY_RUN = "ANNEX_LIBRARY_BUDGET_DRY_RUN"
 
 INDEX_FILENAME = "index-v1.sqlite3"
 
@@ -36,6 +47,10 @@ DEFAULT_HTTP_HOST = "127.0.0.1"
 DEFAULT_HTTP_PORT = 8765
 DEFAULT_HTTP_PATH = "/mcp"
 DEFAULT_SESSION_IDLE_TIMEOUT = 1800.0
+DEFAULT_SYNC_DEBOUNCE = 3.0
+DEFAULT_BUDGET_INTERVAL = 900.0
+DEFAULT_BUDGET_MODE = "disk"
+DEFAULT_BUDGET_GRACE_DAYS = 14.0
 
 
 def _cache_slug(name: str) -> str:
@@ -175,6 +190,137 @@ def _validate_token(token: str, *, source: str) -> str:
             "whitespace or control characters"
         )
     return token
+
+
+def validate_remote_name(value: object, *, source: str) -> str:
+    """Validate a Git/remote name without allowing option injection."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{source} must not be empty")
+    if value.startswith("-"):
+        raise ValueError(f"{source} must not start with '-'")
+    if any(
+        character.isspace() or unicodedata.category(character).startswith("C")
+        for character in value
+    ):
+        raise ValueError(
+            f"{source} must not contain whitespace or control characters"
+        )
+    return value
+
+
+def _parse_bool_value(value: object, *, source: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{source} must be a boolean (1/true/yes/on or 0/false/no/off): {value!r}"
+        )
+    normalized = value.strip().lower()
+    if normalized in {"1", "true", "yes", "on"}:
+        return True
+    if normalized in {"0", "false", "no", "off", ""}:
+        return False
+    raise ValueError(
+        f"{source} must be a boolean (1/true/yes/on or 0/false/no/off): {value!r}"
+    )
+
+
+def _parse_finite_float(
+    value: object, *, source: str, allow_bool: bool = False
+) -> float:
+    if isinstance(value, bool) and not allow_bool:
+        raise ValueError(f"{source} must be a finite number: {value!r}")
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{source} must be a finite number: {value!r}") from exc
+    if not math.isfinite(parsed):
+        raise ValueError(f"{source} must be a finite number: {value!r}")
+    return parsed
+
+
+def _env_optional_float(
+    name: str,
+    explicit: object | None,
+    *,
+    default: float | None,
+    disallow_zero: bool,
+) -> float | None:
+    raw: object | None = explicit
+    source = _field_source(name)
+    if raw is None:
+        env = os.environ.get(name)
+        if env is None or not env.strip():
+            return default
+        raw = env.strip()
+    value = _parse_finite_float(raw, source=source)
+    if disallow_zero:
+        if value < 0:
+            raise ValueError(f"{source} must not be negative: {value!r}")
+        return None if value == 0 else value
+    if value < 0:
+        raise ValueError(f"{source} must not be negative: {value!r}")
+    return value
+
+
+def _env_positive_float(
+    name: str, explicit: object | None, *, default: float
+) -> float:
+    raw: object | None = explicit
+    if raw is None:
+        env = os.environ.get(name)
+        if env is None or not env.strip():
+            return default
+        raw = env.strip()
+    value = _parse_finite_float(raw, source=_field_source(name))
+    if value <= 0:
+        raise ValueError(
+            f"{_field_source(name)} must be a positive finite number: {value!r}"
+        )
+    return value
+
+
+def _env_bool(
+    name: str, explicit: object | None, *, default: bool
+) -> bool:
+    if explicit is not None:
+        return _parse_bool_value(explicit, source=_field_source(name))
+    env = os.environ.get(name)
+    if env is None:
+        return default
+    return _parse_bool_value(env, source=_field_source(name))
+
+
+def _env_remote(
+    name: str, explicit: object | None
+) -> str | None:
+    raw: object | None = explicit
+    if raw is None:
+        env = os.environ.get(name)
+        if env is None or not env.strip():
+            return None
+        raw = env
+    return validate_remote_name(raw, source=_field_source(name))
+
+
+_ENV_FIELD_NAMES = {
+    ENV_SYNC_INTERVAL: "sync_interval",
+    ENV_SYNC_ON_WRITE: "sync_on_write",
+    ENV_SYNC_DEBOUNCE: "sync_debounce",
+    ENV_SYNC_CONTENT_REMOTE: "sync_content_remote",
+    ENV_SYNC_GET: "sync_get",
+    ENV_BUDGET_GIB: "budget_gib",
+    ENV_BUDGET_INTERVAL: "budget_interval",
+    ENV_BUDGET_MODE: "budget_mode",
+    ENV_BUDGET_GRACE_DAYS: "budget_grace_days",
+    ENV_BUDGET_REQUIRE_REMOTE: "budget_require_remote",
+    ENV_BUDGET_DRY_RUN: "budget_dry_run",
+}
+
+
+def _field_source(name: str) -> str:
+    field = _ENV_FIELD_NAMES.get(name, name)
+    return field if field == name else f"{field} ({name})"
 
 
 def load_token_file(path: str | os.PathLike[str]) -> str:
@@ -321,6 +467,182 @@ class HttpConfig:
                 "provide --token, --token-file, or ANNEX_LIBRARY_TOKEN, "
                 "or pass --allow-remote-no-auth explicitly"
             )
+
+
+@dataclass(frozen=True)
+class MaintenanceConfig:
+    """Opt-in background sync and local disk budget settings.
+
+    Background maintenance is only ever started by the persistent Streamable
+    HTTP server. Stdio, one-shot CLI modes, ``--status`` and ``--rebuild``
+    ignore these settings entirely.
+    """
+
+    sync_interval: float | None = None
+    sync_on_write: bool = False
+    sync_debounce: float = DEFAULT_SYNC_DEBOUNCE
+    sync_content_remote: str | None = None
+    sync_get: bool = False
+    budget_gib: float | None = None
+    budget_interval: float = DEFAULT_BUDGET_INTERVAL
+    budget_mode: str = DEFAULT_BUDGET_MODE
+    budget_grace_days: float = DEFAULT_BUDGET_GRACE_DAYS
+    budget_require_remote: str | None = None
+    budget_dry_run: bool = False
+
+    def __post_init__(self) -> None:
+        for name in ("sync_interval", "budget_gib"):
+            value = getattr(self, name)
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and value == 0
+            ):
+                object.__setattr__(self, name, None)
+
+    @classmethod
+    def from_env(
+        cls,
+        *,
+        sync_interval: object | None = None,
+        sync_on_write: object | None = None,
+        sync_debounce: object | None = None,
+        sync_content_remote: object | None = None,
+        sync_get: object | None = None,
+        budget_gib: object | None = None,
+        budget_interval: object | None = None,
+        budget_mode: object | None = None,
+        budget_grace_days: object | None = None,
+        budget_require_remote: object | None = None,
+        budget_dry_run: object | None = None,
+    ) -> "MaintenanceConfig":
+        configured = cls(
+            sync_interval=_env_optional_float(
+                ENV_SYNC_INTERVAL, sync_interval, default=None, disallow_zero=True
+            ),
+            sync_on_write=_env_bool(
+                ENV_SYNC_ON_WRITE, sync_on_write, default=False
+            ),
+            sync_debounce=_env_optional_float(
+                ENV_SYNC_DEBOUNCE,
+                sync_debounce,
+                default=DEFAULT_SYNC_DEBOUNCE,
+                disallow_zero=False,
+            ),
+            sync_content_remote=_env_remote(
+                ENV_SYNC_CONTENT_REMOTE, sync_content_remote
+            ),
+            sync_get=_env_bool(ENV_SYNC_GET, sync_get, default=False),
+            budget_gib=_env_optional_float(
+                ENV_BUDGET_GIB, budget_gib, default=None, disallow_zero=True
+            ),
+            budget_interval=_env_positive_float(
+                ENV_BUDGET_INTERVAL, budget_interval, default=DEFAULT_BUDGET_INTERVAL
+            ),
+            budget_mode=_resolve_budget_mode(budget_mode),
+            budget_grace_days=_env_optional_float(
+                ENV_BUDGET_GRACE_DAYS,
+                budget_grace_days,
+                default=DEFAULT_BUDGET_GRACE_DAYS,
+                disallow_zero=False,
+            ),
+            budget_require_remote=_env_remote(
+                ENV_BUDGET_REQUIRE_REMOTE, budget_require_remote
+            ),
+            budget_dry_run=_env_bool(
+                ENV_BUDGET_DRY_RUN, budget_dry_run, default=False
+            ),
+        )
+        configured.check()
+        return configured
+
+    @property
+    def sync_enabled(self) -> bool:
+        return self.sync_interval is not None or self.sync_on_write
+
+    @property
+    def budget_enabled(self) -> bool:
+        return self.budget_gib is not None
+
+    @property
+    def enabled(self) -> bool:
+        return self.sync_enabled or self.budget_enabled
+
+    @property
+    def effective_budget_remote(self) -> str | None:
+        return self.budget_require_remote or self.sync_content_remote
+
+    def check(self) -> None:
+        """Validate every maintenance setting before the server starts."""
+        for name, value in (
+            ("sync_interval", self.sync_interval),
+            ("budget_gib", self.budget_gib),
+        ):
+            if value is None:
+                continue
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(
+                    f"{name} must be a positive finite number or None: {value!r}"
+                )
+        if not isinstance(self.sync_on_write, bool):
+            raise ValueError("sync_on_write must be a boolean")
+        if not isinstance(self.sync_get, bool):
+            raise ValueError("sync_get must be a boolean")
+        if not isinstance(self.budget_dry_run, bool):
+            raise ValueError("budget_dry_run must be a boolean")
+        for name, value, allow_zero in (
+            ("sync_debounce", self.sync_debounce, True),
+            ("budget_grace_days", self.budget_grace_days, True),
+            ("budget_interval", self.budget_interval, False),
+        ):
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or (value < 0 if allow_zero else value <= 0)
+            ):
+                qualifier = "non-negative" if allow_zero else "positive"
+                raise ValueError(
+                    f"{name} must be a {qualifier} finite number: {value!r}"
+                )
+        if self.sync_content_remote is not None:
+            validate_remote_name(
+                self.sync_content_remote, source="sync_content_remote"
+            )
+        if self.budget_require_remote is not None:
+            validate_remote_name(
+                self.budget_require_remote, source="budget_require_remote"
+            )
+        if self.budget_mode not in {"disk", "content"}:
+            raise ValueError(
+                f"budget_mode must be one of 'disk' or 'content': {self.budget_mode!r}"
+            )
+
+
+def _resolve_budget_mode(explicit: object | None) -> str:
+    if explicit is None:
+        raw = os.environ.get(ENV_BUDGET_MODE)
+        if raw is None or not raw.strip():
+            return DEFAULT_BUDGET_MODE
+        value = raw.strip().lower()
+    else:
+        if not isinstance(explicit, str):
+            raise ValueError(
+                f"budget_mode ({ENV_BUDGET_MODE}) must be one of 'disk' or "
+                f"'content': {explicit!r}"
+            )
+        value = explicit.strip().lower()
+    if value not in {"disk", "content"}:
+        raise ValueError(
+            f"budget_mode ({ENV_BUDGET_MODE}) must be one of 'disk' or "
+            f"'content': {explicit if explicit is not None else raw!r}"
+        )
+    return value
 
 
 @dataclass(frozen=True)

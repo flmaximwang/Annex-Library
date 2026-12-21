@@ -27,7 +27,7 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import __version__
-from .config import HttpConfig, is_loopback_host
+from .config import HttpConfig, MaintenanceConfig, is_loopback_host
 from .refresh import IndexManager
 from .server import SERVICE_NAME, status_payload
 
@@ -255,10 +255,48 @@ def _listening_url(http_config: HttpConfig) -> str:
     return f"http://{host}:{http_config.port}{http_config.path}"
 
 
+def _maintenance_summary(config: MaintenanceConfig) -> str:
+    parts: list[str] = []
+    if config.sync_enabled:
+        bits: list[str] = []
+        if config.sync_interval is not None:
+            bits.append(f"interval={config.sync_interval:g}s")
+        if config.sync_on_write:
+            bits.append(f"on_write_debounce={config.sync_debounce:g}s")
+        if config.sync_content_remote:
+            bits.append(f"content_remote={config.sync_content_remote}")
+        if config.sync_get:
+            bits.append("get")
+        parts.append("sync(" + ",".join(bits) + ")")
+    if config.budget_enabled:
+        bits = [
+            f"budget={config.budget_gib:g}GiB",
+            f"mode={config.budget_mode}",
+            f"interval={config.budget_interval:g}s",
+        ]
+        if config.effective_budget_remote:
+            bits.append(f"require_remote={config.effective_budget_remote}")
+        if config.budget_dry_run:
+            bits.append("dry_run")
+        parts.append("budget(" + ",".join(bits) + ")")
+    return "+".join(parts)
+
+
+_MAINTENANCE_CONFIG_UNSET = object()
+
+
 async def run_http_server_async(
-    server: MCPServer, manager: IndexManager, http_config: HttpConfig
+    server: MCPServer,
+    manager: IndexManager,
+    http_config: HttpConfig,
+    maintenance_config: MaintenanceConfig | None | object = _MAINTENANCE_CONFIG_UNSET,
 ) -> None:
     http_config.check()
+    if maintenance_config is _MAINTENANCE_CONFIG_UNSET:
+        maintenance_config = MaintenanceConfig.from_env()
+    assert maintenance_config is None or isinstance(
+        maintenance_config, MaintenanceConfig
+    )
     app = build_http_app(server, manager, http_config)
     startup_warning: str | None = None
     if not is_loopback_host(http_config.host) and not http_config.token:
@@ -273,19 +311,38 @@ async def run_http_server_async(
         f"(library_root={manager.index.library_root}, "
         f"session={session_mode}, auth={auth_mode})"
     )
-    await _GracefulUvicornServer(
-        uvicorn.Config(
-            app,
-            host=http_config.host,
-            port=http_config.port,
-            log_level="info",
-        ),
-        startup_warning=startup_warning,
-        startup_message=startup_message,
-    ).serve()
+    maintenance = None
+    if maintenance_config is not None and maintenance_config.enabled:
+        from .maintenance import MaintenanceManager
+
+        maintenance = MaintenanceManager(manager, maintenance_config)
+        startup_message += f", maintenance={_maintenance_summary(maintenance_config)}"
+    try:
+        if maintenance is not None:
+            manager.attach_maintenance(maintenance)
+            maintenance.start()
+        await _GracefulUvicornServer(
+            uvicorn.Config(
+                app,
+                host=http_config.host,
+                port=http_config.port,
+                log_level="info",
+            ),
+            startup_warning=startup_warning,
+            startup_message=startup_message,
+        ).serve()
+    finally:
+        if maintenance is not None:
+            maintenance.stop()
+            manager.detach_maintenance()
 
 
 def run_http_server(
-    server: MCPServer, manager: IndexManager, http_config: HttpConfig
+    server: MCPServer,
+    manager: IndexManager,
+    http_config: HttpConfig,
+    maintenance_config: MaintenanceConfig | None | object = _MAINTENANCE_CONFIG_UNSET,
 ) -> None:
-    asyncio.run(run_http_server_async(server, manager, http_config))
+    asyncio.run(
+        run_http_server_async(server, manager, http_config, maintenance_config)
+    )

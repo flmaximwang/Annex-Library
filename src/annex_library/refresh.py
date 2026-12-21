@@ -5,10 +5,14 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
 
 from .catalog import catalog_scope, catalog_snapshot, head_revision
 from .index import Index, IndexStats, snapshot_digest
 from .spec import load_spec
+
+if TYPE_CHECKING:
+    from .maintenance import MaintenanceManager
 
 
 @dataclass
@@ -35,6 +39,9 @@ class IndexManager:
     _lock: threading.RLock = field(default_factory=threading.RLock)
     _signatures: dict[str, tuple] = field(default_factory=dict)
     _health: tuple[bool, str | None] = field(default=(False, None), init=False)
+    _maintenance: "MaintenanceManager | None" = field(
+        default=None, init=False, repr=False
+    )
 
     def start(self) -> None:
         self.refresh_now()
@@ -47,6 +54,23 @@ class IndexManager:
         if self._thread is not None:
             self._thread.join()
         self.index.close()
+
+    def attach_maintenance(self, maintenance: "MaintenanceManager") -> None:
+        with self._lock:
+            self._maintenance = maintenance
+
+    def detach_maintenance(self) -> "MaintenanceManager | None":
+        with self._lock:
+            previous = self._maintenance
+            self._maintenance = None
+            return previous
+
+    def notify_write(self) -> None:
+        """Ask attached background maintenance to schedule a debounced sync."""
+        with self._lock:
+            maintenance = self._maintenance
+        if maintenance is not None:
+            maintenance.notify_write()
 
     def _watch_loop(self) -> None:
         while not self._stop.wait(self.poll_interval):
@@ -162,8 +186,9 @@ class IndexManager:
             stats = self.state.stats
             build_count = self.state.build_count
             last_error = self.state.last_error
+            maintenance = self._maintenance
         stale = self.is_stale()
-        return {
+        payload: dict[str, Any] = {
             "generation": generation,
             "index_path": str(self.index.path),
             "library_root": str(self.index.library_root),
@@ -177,3 +202,6 @@ class IndexManager:
             "stale": stale,
             "last_error": last_error,
         }
+        if maintenance is not None:
+            payload["maintenance"] = maintenance.describe()
+        return payload

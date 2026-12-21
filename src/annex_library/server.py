@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -22,6 +23,7 @@ from .config import (
     ENV_TRANSPORT,
     Config,
     HttpConfig,
+    MaintenanceConfig,
     normalize_transport,
 )
 from .index import Index
@@ -171,13 +173,142 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "(default: $ANNEX_LIBRARY_AUTO_PUSH or disabled)"
         ),
     )
+    parser.add_argument(
+        "--sync-interval",
+        type=float,
+        default=None,
+        help=(
+            "Periodic background sync interval in seconds for persistent HTTP mode "
+            "(0 disables; default: $ANNEX_LIBRARY_SYNC_INTERVAL or disabled)"
+        ),
+    )
+    parser.add_argument(
+        "--sync-on-write",
+        action="store_true",
+        default=None,
+        help=(
+            "Trigger a debounced background sync after committed HTTP writes "
+            "(default: $ANNEX_LIBRARY_SYNC_ON_WRITE or disabled)"
+        ),
+    )
+    parser.add_argument(
+        "--sync-debounce",
+        type=float,
+        default=None,
+        help=(
+            "Seconds to debounce write-triggered background sync "
+            "(default: $ANNEX_LIBRARY_SYNC_DEBOUNCE or 3.0)"
+        ),
+    )
+    parser.add_argument(
+        "--sync-content-remote",
+        default=None,
+        metavar="REMOTE",
+        help=(
+            "git-annex remote to copy local content to during background sync "
+            "(default: $ANNEX_LIBRARY_SYNC_CONTENT_REMOTE)"
+        ),
+    )
+    parser.add_argument(
+        "--sync-get",
+        action="store_true",
+        default=None,
+        help=(
+            "Run git annex get --auto during background sync to fetch wanted content "
+            "(default: $ANNEX_LIBRARY_SYNC_GET or disabled)"
+        ),
+    )
+    parser.add_argument(
+        "--budget-gib",
+        type=float,
+        default=None,
+        help=(
+            "Local annex content budget in GiB for background eviction "
+            "(0 disables; default: $ANNEX_LIBRARY_BUDGET_GIB or disabled)"
+        ),
+    )
+    parser.add_argument(
+        "--budget-interval",
+        type=float,
+        default=None,
+        help=(
+            "Seconds between disk budget checks "
+            "(default: $ANNEX_LIBRARY_BUDGET_INTERVAL or 900.0)"
+        ),
+    )
+    parser.add_argument(
+        "--budget-mode",
+        choices=("disk", "content"),
+        default=None,
+        help=(
+            "What the budget measures: full local disk copies or annex content only "
+            "(default: $ANNEX_LIBRARY_BUDGET_MODE or disk)"
+        ),
+    )
+    parser.add_argument(
+        "--budget-grace-days",
+        type=float,
+        default=None,
+        help=(
+            "Minimum age in days since first added to Git before budget eviction "
+            "(default: $ANNEX_LIBRARY_BUDGET_GRACE_DAYS or 14.0)"
+        ),
+    )
+    parser.add_argument(
+        "--budget-require-remote",
+        default=None,
+        metavar="REMOTE",
+        help=(
+            "Require a copy on this remote before local budget eviction "
+            "(default: $ANNEX_LIBRARY_BUDGET_REQUIRE_REMOTE)"
+        ),
+    )
+    parser.add_argument(
+        "--budget-dry-run",
+        action="store_true",
+        default=None,
+        help=(
+            "Report budget eviction plans without dropping files "
+            "(default: $ANNEX_LIBRARY_BUDGET_DRY_RUN or disabled)"
+        ),
+    )
     return parser.parse_args(argv)
+
+
+def _run_http_server(
+    server: object,
+    manager: IndexManager,
+    http_config: HttpConfig,
+    maintenance_config: MaintenanceConfig | None,
+) -> None:
+    from . import http_server as http_server_module
+
+    runner = http_server_module.run_http_server
+    try:
+        parameters = list(inspect.signature(runner).parameters.values())
+    except (TypeError, ValueError):
+        parameters = []
+    positional = [
+        p
+        for p in parameters
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    has_varargs = any(p.kind is inspect.Parameter.VAR_POSITIONAL for p in parameters)
+    has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters)
+    names = {p.name for p in parameters}
+    if has_varargs or len(positional) >= 4:
+        runner(server, manager, http_config, maintenance_config)  # type: ignore[arg-type]
+    elif "maintenance_config" in names or has_varkw:
+        runner(server, manager, http_config, maintenance_config=maintenance_config)  # type: ignore[arg-type]
+    elif has_varkw or len(positional) >= 3:
+        runner(server, manager, http_config)  # type: ignore[arg-type]
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     transport = DEFAULT_TRANSPORT
     http_config: HttpConfig | None = None
+    maintenance_config: MaintenanceConfig | None = None
     if not (args.rebuild or args.status):
         try:
             transport = normalize_transport(
@@ -198,6 +329,20 @@ def main(argv: list[str] | None = None) -> int:
                     session_idle_timeout=args.session_idle_timeout,
                 )
                 http_config.check()
+                maintenance_config = MaintenanceConfig.from_env(
+                    sync_interval=args.sync_interval,
+                    sync_on_write=args.sync_on_write,
+                    sync_debounce=args.sync_debounce,
+                    sync_content_remote=args.sync_content_remote,
+                    sync_get=args.sync_get,
+                    budget_gib=args.budget_gib,
+                    budget_interval=args.budget_interval,
+                    budget_mode=args.budget_mode,
+                    budget_grace_days=args.budget_grace_days,
+                    budget_require_remote=args.budget_require_remote,
+                    budget_dry_run=args.budget_dry_run,
+                )
+                maintenance_config.check()
         except (ValueError, OSError) as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 2
@@ -225,10 +370,8 @@ def main(argv: list[str] | None = None) -> int:
         manager.start()
         server = build_server(manager)
         if transport == "streamable-http":
-            from .http_server import run_http_server
-
             assert http_config is not None
-            run_http_server(server, manager, http_config)
+            _run_http_server(server, manager, http_config, maintenance_config)
         else:
             asyncio.run(server.run_stdio_async())
         return 0

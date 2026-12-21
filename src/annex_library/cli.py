@@ -168,7 +168,8 @@ def build_parser(prog: str = "annex-lib") -> argparse.ArgumentParser:
         metavar="KEY=VALUE",
         default=None,
         help=(
-            "Filter by metadata key=value (repeatable, AND; exact case-insensitive match)."
+            "Filter by metadata key=value (repeatable, AND; exact case-insensitive NFKC "
+            "match). Use --fields for contains/gt/gte/lt/lte operator objects."
         ),
     )
     tags_parser = subparsers.choices["tags"]

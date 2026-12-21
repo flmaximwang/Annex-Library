@@ -7,7 +7,16 @@ import time
 from pathlib import Path, PurePosixPath
 
 from .catalog import annex_present_paths, probe_local_present
-from .index import Index, Query, list_tags, lookup_by_path, refresh_local_state, search
+from .index import (
+    FieldFilterError,
+    Index,
+    Query,
+    list_tags,
+    lookup_by_path,
+    refresh_local_state,
+    search,
+    validate_field_filter,
+)
 from .metadata_extract import extract_metadata
 from .normalize import clean_tag, parse_iso_date, validate_tag_syntax
 from .refresh import IndexManager
@@ -47,34 +56,38 @@ def _iso_date(value: str | None, field: str) -> str | None:
 # --------------------------------------------------------------------------- #
 
 
-def _validate_search_fields(fields: object) -> dict[str, str]:
-    """Validate ``fields`` and convert scalar values to normalized query strings."""
+def _validate_search_fields(fields: object) -> dict[str, object]:
+    """Validate ``fields`` and convert scalar values to query strings."""
     if not isinstance(fields, dict):
         raise ToolError(
-            "fields must be an object mapping keys to scalar values",
+            "fields must be an object mapping keys to scalar values or operator objects",
             code="invalid_argument",
         )
-    converted: dict[str, str] = {}
+    converted: dict[str, object] = {}
     for key, value in fields.items():
         if not isinstance(key, str) or not key.strip():
             raise ToolError(
                 f"invalid fields key {key!r}: keys must be nonempty strings",
                 code="invalid_argument",
             )
+        try:
+            validate_field_filter(value)
+        except FieldFilterError as exc:
+            raise ToolError(
+                f"invalid value for fields[{key!r}]: {exc}",
+                code="invalid_argument",
+            ) from exc
         if isinstance(value, bool):
             converted[key] = "true" if value else "false"
         elif isinstance(value, (int, float)):
             converted[key] = str(value)
         elif isinstance(value, str):
-            if not value.strip():
-                raise ToolError(
-                    f"invalid value for fields[{key!r}]: must be a nonempty string",
-                    code="invalid_argument",
-                )
+            converted[key] = value
+        elif isinstance(value, dict):
             converted[key] = value
         else:
             raise ToolError(
-                f"invalid value for fields[{key!r}]: must be a string, number, or boolean",
+                f"invalid value for fields[{key!r}]: must be a scalar or operator object",
                 code="invalid_argument",
             )
     return converted

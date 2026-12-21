@@ -452,21 +452,21 @@ def test_search_rejects_invalid_query_tags(tag_manager, tag: str) -> None:
 
 
 def test_schema_version_is_3_and_v2_cache_is_rebuilt(tag_library: Path, tmp_path: Path) -> None:
-    assert SCHEMA_VERSION == 4
+    assert SCHEMA_VERSION == 5
     index_path = tmp_path / "v2.sqlite3"
     index = Index(index_path, tag_library)
     index.build()
-    assert index.meta("schema_version") == "4"
+    assert index.meta("schema_version") == "5"
     index.close()
 
     with sqlite3.connect(index_path) as conn:
-        conn.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+        conn.execute("UPDATE meta SET value = '4' WHERE key = 'schema_version'")
         conn.commit()
 
     manager = IndexManager(Index(index_path, tag_library), watch=False)
     manager.start()
     try:
-        assert manager.index.meta("schema_version") == "4"
+        assert manager.index.meta("schema_version") == "5"
         payload = annex_lib_search(manager, tags=["Projects/4N课题"])
         assert payload["total_works"] == 3
     finally:

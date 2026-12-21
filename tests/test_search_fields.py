@@ -79,6 +79,13 @@ DOCKER_META: dict[str, Any] = {
     "platforms": ["linux", "macos"],
     "pinned": True,
     "priority": 1,
+    "sku": "GLDE-70-1192",
+    "cas": "9001-37-0",
+    "code": "A_B%50",
+    "price": 120,
+    "weight": "42.5",
+    "sizes": [50, 150],
+    "quoted": "2026-07-15",
     "label": "ＡＢＣ－１２３",
     "keywords": ["Alpha", "alpha", " ALPHA "],
     "mixed": ["ok", {"nested": "no"}, ["x"], None, ""],
@@ -105,6 +112,10 @@ POSTGRES_META: dict[str, Any] = {
     "pinned": False,
     "priority": 2,
     "rating": 0,
+    "code": "XYZ-1",
+    "price": 90,
+    "sizes": [40, 250],
+    "quoted": "2026-01-10",
 }
 
 BACKUP_META: dict[str, Any] = {
@@ -120,6 +131,8 @@ BACKUP_META: dict[str, Any] = {
     "platforms": ["linux"],
     "pinned": True,
     "priority": 1,
+    "price": 600,
+    "quoted": "2026-12-31",
 }
 
 PAPER_META: dict[str, Any] = {
@@ -187,7 +200,12 @@ def library(tmp_path: Path) -> Path:
     _write_json(root, "config.json", CONFIG)
     _write(root, "README.md", "# Custom Library\n")
 
-    _add_bundle(root, DOCKER_BUNDLE, DOCKER_META, summary="# Docker\n")
+    _add_bundle(
+        root,
+        DOCKER_BUNDLE,
+        DOCKER_META,
+        summary="# Docker\n\nBarley enzymes and 发酵大麦 notes.\n",
+    )
     _write(root, f"{DOCKER_BUNDLE}/draft-notes.md", "# notes kept\n")
 
     _add_bundle(root, POSTGRES_BUNDLE, POSTGRES_META, summary="# PostgreSQL\n")
@@ -424,6 +442,95 @@ def test_multi_field_and_semantics_and_builtin_fields(index: Index) -> None:
     assert _works(index, collection="Cheatsheet", fields={"source": "runbook"}) == []
 
 
+def test_summary_body_and_numeric_values_are_indexed(library: Path, index: Index) -> None:
+    docker = _entry_map(library)["docker"]
+    assert "Barley enzymes and 发酵大麦 notes." in docker.body
+    assert "barley" in docker.body_norm
+    assert "发酵大麦" in docker.body_norm
+
+    rows = {
+        row["field_key"]: row["value_num"]
+        for row in index.conn.execute(
+            "SELECT f.field_key, f.value_num FROM entry_fields f "
+            "JOIN entries e ON e.id = f.entry_id WHERE e.entry_id = 'docker'"
+        ).fetchall()
+    }
+    assert rows["price"] == 120.0
+    assert rows["weight"] == 42.5
+    assert rows["priority"] == 1.0
+    assert rows["sku"] is None
+    assert rows["code"] is None
+    # Booleans and nonnumeric strings are not indexed as numbers.
+    assert rows["pinned"] is None
+
+
+def test_text_search_matches_summary_body_only_words(index: Index) -> None:
+    results, _ = search(index, Query(text="barley"))
+    assert [work.work_id for work in results] == ["docker"]
+
+    results, _ = search(index, Query(text="发酵大麦"))
+    assert [work.work_id for work in results] == ["docker"]
+
+
+def test_text_search_matches_custom_field_values(index: Index) -> None:
+    results, _ = search(index, Query(text="9001-37-0"))
+    assert [work.work_id for work in results] == ["docker"]
+
+    results, _ = search(index, Query(text="GLDE-70-1192"))
+    assert [work.work_id for work in results] == ["docker"]
+
+
+def test_fields_contains_operator_is_case_insensitive_and_wildcard_literal(
+    index: Index,
+) -> None:
+    assert _works(index, fields={"sku": {"contains": "70-119"}}) == ["docker"]
+    assert _works(index, fields={"sku": {"contains": "glde-70"}}) == ["docker"]
+    assert _works(index, fields={"cas": {"contains": "9001"}}) == ["docker"]
+    assert _works(index, fields={"cas": {"contains": "NOPE"}}) == []
+
+    # LIKE wildcards in the operand are literal, not metacharacters.
+    assert _works(index, fields={"code": {"contains": "%"}}) == ["docker"]
+    assert _works(index, fields={"code": {"contains": "_"}}) == ["docker"]
+    assert _works(index, fields={"code": {"contains": "a_b%5"}}) == ["docker"]
+
+
+def test_fields_operators_are_anded_on_the_same_field_row(index: Index) -> None:
+    assert _works(
+        index,
+        fields={"sku": {"eq": "glde-70-1192", "contains": "70-119"}},
+    ) == ["docker"]
+    assert _works(
+        index,
+        fields={"sku": {"eq": "glde-70-1192", "contains": "missing"}},
+    ) == []
+
+    # No single list element in postgres satisfies both bounds.
+    assert _works(index, fields={"sizes": {"gte": 100, "lte": 200}}) == ["docker"]
+
+
+def test_fields_numeric_range_operators_compare_numerically(index: Index) -> None:
+    assert set(_works(index, fields={"price": {"gte": 100, "lte": 500}})) == {"docker"}
+    assert set(_works(index, fields={"price": {"gt": 100}})) == {"backup", "docker"}
+    assert _works(index, fields={"price": {"lt": 100}}) == ["postgres"]
+    assert set(_works(index, fields={"price": {"lte": 120}})) == {"docker", "postgres"}
+    # 90 is numerically below 100 even though "90" sorts above "100" as text.
+    assert set(_works(index, fields={"price": {"gte": 100}})) == {"backup", "docker"}
+
+
+def test_fields_iso_date_range_operators_compare_normalized_strings(index: Index) -> None:
+    assert set(
+        _works(
+            index,
+            fields={"quoted": {"gte": "2026-06-01", "lte": "2026-12-31"}},
+        )
+    ) == {"backup", "docker"}
+    assert _works(index, fields={"quoted": {"lt": "2026-07-15"}}) == ["postgres"]
+    assert set(_works(index, fields={"quoted": {"lte": "2026-07-15"}})) == {
+        "docker",
+        "postgres",
+    }
+
+
 def test_summary_filters_echo_query_fields(index: Index) -> None:
     _, summary = search(index, Query(fields={"type": "runbook"}))
     assert summary["filters"]["fields"] == {"type": "runbook"}
@@ -594,6 +701,28 @@ def test_annex_lib_search_fields_combines_multiple_fields_with_and(search_manage
     assert _work_ids(mismatch) == []
 
 
+def test_annex_lib_search_fields_substring_and_range_operators(search_manager) -> None:
+    substring = annex_lib_search(
+        search_manager, fields={"sku": {"contains": "70-119"}}
+    )
+    assert _work_ids(substring) == ["docker"]
+    assert substring["query"]["fields"] == {"sku": {"contains": "70-119"}}
+
+    price_range = annex_lib_search(
+        search_manager, fields={"price": {"gte": 100, "lte": 500}}
+    )
+    assert _work_ids(price_range) == ["docker"]
+
+    date_range = annex_lib_search(
+        search_manager,
+        fields={"quoted": {"gte": "2026-06-01", "lte": "2026-12-31"}},
+    )
+    assert set(_work_ids(date_range)) == {"backup", "docker"}
+
+    text_field = annex_lib_search(search_manager, text="GLDE-70-1192")
+    assert _work_ids(text_field) == ["docker"]
+
+
 @pytest.mark.parametrize(
     "fields",
     [
@@ -606,6 +735,18 @@ def test_annex_lib_search_fields_combines_multiple_fields_with_and(search_manage
         {"software": ["docker"]},
         {"software": {"nested": "no"}},
         {"software": None},
+        {"software": {}},
+        {"software": {"eq": "docker", "unknown": "x"}},
+        {"software": {"unknown": "docker"}},
+        {"priority": {"gt": True}},
+        {"priority": {"gte": float("inf")}},
+        {"priority": {"lt": float("nan")}},
+        {"priority": {"gt": None}},
+        {"priority": {"gt": ["1"]}},
+        {"sku": {"contains": ""}},
+        {"sku": {"contains": "   "}},
+        {"sku": {"contains": ["x"]}},
+        {"sku": {"eq": ""}},
     ],
 )
 def test_annex_lib_search_rejects_invalid_fields(search_manager, fields: object) -> None:
@@ -653,6 +794,24 @@ def test_cli_search_accepts_fields_json_object(library: Path, tmp_path: Path, ca
     payload = json.loads(capsys.readouterr().out)
     assert _work_ids(payload) == ["docker"]
     assert payload["query"]["fields"] == {"software": "docker"}
+
+
+def test_cli_search_accepts_fields_operator_objects(library: Path, tmp_path: Path, capsys) -> None:
+    code = cli.main(
+        [
+            "search",
+            "--library",
+            str(library),
+            "--index",
+            str(tmp_path / "cli-fields-operators.sqlite3"),
+            "--fields",
+            '{"price": {"gte": 100, "lte": 500}}',
+        ]
+    )
+    assert code == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert _work_ids(payload) == ["docker"]
+    assert payload["query"]["fields"] == {"price": {"gte": 100, "lte": 500}}
 
 
 @pytest.mark.parametrize("bad_field", ["missing-equals", "=docker", "   =docker"])

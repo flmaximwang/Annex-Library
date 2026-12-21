@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import time
@@ -49,7 +50,7 @@ from ._locking import exclusive_file_lock
 from .normalize import clean_tag, normalize_doi, normalize_tag, normalize_text, validate_tag_syntax
 from .spec import load_spec
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -88,6 +89,7 @@ CREATE TABLE IF NOT EXISTS entries (
     identifiers_json TEXT NOT NULL,
     extra_json TEXT NOT NULL,
     warnings_json TEXT NOT NULL,
+    body_norm TEXT NOT NULL DEFAULT '',
     searchable INTEGER NOT NULL DEFAULT 1
 );
 
@@ -102,9 +104,11 @@ CREATE INDEX IF NOT EXISTS entry_tags_tag ON entry_tags(tag_norm);
 CREATE TABLE IF NOT EXISTS entry_fields (
     entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
     field_key TEXT NOT NULL,
-    value_norm TEXT NOT NULL
+    value_norm TEXT NOT NULL,
+    value_num REAL
 );
 CREATE INDEX IF NOT EXISTS entry_fields_kv ON entry_fields(field_key, value_norm);
+CREATE INDEX IF NOT EXISTS entry_fields_key_num ON entry_fields(field_key, value_num);
 CREATE INDEX IF NOT EXISTS entry_fields_entry ON entry_fields(entry_id);
 
 CREATE TABLE IF NOT EXISTS attachments (
@@ -495,6 +499,7 @@ def _populate(conn: sqlite3.Connection, scan: ScanResult) -> tuple[int, int, int
                 json.dumps(entry.identifiers, ensure_ascii=False, sort_keys=True),
                 json.dumps(entry.extra, ensure_ascii=False, sort_keys=True),
                 json.dumps(entry.warnings, ensure_ascii=False),
+                entry.body_norm,
                 1,
             )
         )
@@ -521,7 +526,7 @@ def _populate(conn: sqlite3.Connection, scan: ScanResult) -> tuple[int, int, int
                 if pair in seen_fields:
                     continue
                 seen_fields.add(pair)
-                field_rows.append((index, key_norm, val_norm))
+                field_rows.append((index, key_norm, val_norm, _field_value_num(item)))
         for attachment in entry.attachments:
             attachment_rows.append(
                 (
@@ -539,12 +544,13 @@ def _populate(conn: sqlite3.Connection, scan: ScanResult) -> tuple[int, int, int
         )
 
     conn.executemany(
-        "INSERT INTO entries VALUES (" + ",".join("?" * 28) + ")",
+        "INSERT INTO entries VALUES (" + ",".join("?" * 29) + ")",
         entry_rows,
     )
     conn.executemany("INSERT OR IGNORE INTO entry_tags VALUES (?, ?, ?)", tag_rows)
     conn.executemany(
-        "INSERT INTO entry_fields(entry_id, field_key, value_norm) VALUES (?, ?, ?)",
+        "INSERT INTO entry_fields(entry_id, field_key, value_norm, value_num) "
+        "VALUES (?, ?, ?, ?)",
         field_rows,
     )
     conn.executemany("INSERT INTO attachments VALUES (NULL, ?, ?, ?, ?, ?, ?, ?)", attachment_rows)
@@ -575,6 +581,32 @@ _IDENTIFIERS_NORM = "REPLACE(REPLACE(UPPER(idx.identifiers_json), '-', ''), ' ',
 # identifiers do contain them (DOIs carry ``_``, e.g. ``10.1002_smll...``).
 _IDENTIFIERS_MATCH = f"{_IDENTIFIERS_NORM} LIKE ? ESCAPE '\\'"
 
+# Built-in metadata columns already have dedicated search predicates (or are
+# identifiers); free-text matching over ``entry_fields`` targets custom fields.
+_TEXT_FIELD_EXCLUDED = (
+    "title",
+    "doi",
+    "isbn",
+    "id",
+    "video_id",
+    "pmid",
+    "pmcid",
+    "arxiv_id",
+    "work_id",
+    "version_type",
+    "journal",
+    "published",
+    "captured",
+    "tags",
+    "authors",
+    "sources",
+    "metadata_path",
+    "source",
+    "url",
+    "stage",
+)
+_TEXT_FIELD_EXCLUDED_SQL = ",".join(f"'{key}'" for key in _TEXT_FIELD_EXCLUDED)
+
 
 def normalize_identifier(value: str) -> str:
     """Return the hyphen/space-insensitive form used to match identifiers."""
@@ -591,6 +623,114 @@ def normalize_field_value(value: object) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
     return unicodedata.normalize("NFKC", str(value)).strip().casefold()
+
+
+_DECIMAL_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+_RANGE_SQL = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
+FIELD_FILTER_OPERATORS = frozenset({"eq", "contains", "gt", "gte", "lt", "lte"})
+
+
+class FieldFilterError(ValueError):
+    """Raised when a ``fields`` filter value or operator is invalid."""
+
+
+def _field_value_num(value: object) -> float | None:
+    """Return a finite numeric value for indexing, or ``None``."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        try:
+            number = float(value)
+        except (OverflowError, ValueError):
+            return None
+        return number if math.isfinite(number) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text or _DECIMAL_RE.fullmatch(text) is None:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+        return number if math.isfinite(number) else None
+    return None
+
+
+def _scalar_operand(value: object, operator: str) -> str:
+    """Normalise one scalar operand for ``eq`` or ``contains``."""
+    if isinstance(value, bool):
+        return normalize_field_value(value)
+    if isinstance(value, (int, float)):
+        if _field_value_num(value) is None:
+            raise FieldFilterError(f"{operator!r} value must be finite")
+        return normalize_field_value(value)
+    if isinstance(value, str):
+        normalized = normalize_field_value(value)
+        if not normalized:
+            raise FieldFilterError(f"{operator!r} value must be a nonempty string")
+        return normalized
+    raise FieldFilterError(
+        f"{operator!r} value must be a string, number, or boolean"
+    )
+
+
+def _range_operand(operator: str, value: object) -> tuple[str, object]:
+    """Return the SQL predicate and parameter for one range operator."""
+    sql_op = _RANGE_SQL[operator]
+    if isinstance(value, bool):
+        raise FieldFilterError(f"{operator!r} value must not be a boolean")
+    if isinstance(value, (int, float)):
+        number = _field_value_num(value)
+        if number is None:
+            raise FieldFilterError(f"{operator!r} value must be finite")
+        return (f"f.value_num IS NOT NULL AND f.value_num {sql_op} ?", number)
+    if isinstance(value, str):
+        normalized = normalize_field_value(value)
+        if not normalized:
+            raise FieldFilterError(f"{operator!r} value must be a nonempty string")
+        return (f"f.value_norm {sql_op} ?", normalized)
+    raise FieldFilterError(
+        f"{operator!r} value must be a finite number or nonempty string"
+    )
+
+
+def _field_filter_parts(value: object) -> tuple[list[str], list[object]]:
+    """Validate one ``fields`` value and return SQL conditions plus parameters."""
+    if isinstance(value, dict):
+        if not value:
+            raise FieldFilterError("operator object must not be empty")
+        conditions: list[str] = []
+        params: list[object] = []
+        for operator, operand in value.items():
+            if not isinstance(operator, str) or operator not in FIELD_FILTER_OPERATORS:
+                raise FieldFilterError(f"unsupported field operator {operator!r}")
+            if operator == "eq":
+                conditions.append("f.value_norm = ?")
+                params.append(_scalar_operand(operand, operator))
+            elif operator == "contains":
+                normalized = _scalar_operand(operand, operator)
+                conditions.append("f.value_norm LIKE ? ESCAPE '\\'")
+                params.append(f"%{_like_literal(normalized)}%")
+            else:
+                condition, param = _range_operand(operator, operand)
+                conditions.append(condition)
+                params.append(param)
+        return conditions, params
+    return ["f.value_norm = ?"], [normalize_field_value(value)]
+
+
+def validate_field_filter(value: object) -> None:
+    """Raise :class:`FieldFilterError` when ``value`` is not a valid filter."""
+    if isinstance(value, dict):
+        _field_filter_parts(value)
+        return
+    if isinstance(value, (bool, int, float)):
+        return
+    if isinstance(value, str):
+        if not value.strip():
+            raise FieldFilterError("value must be a nonempty string")
+        return
+    raise FieldFilterError("value must be a string, number, or boolean")
 
 
 def _like_literal(value: str) -> str:
@@ -610,7 +750,7 @@ class Query:
     captured_to: str | None = None
     collection: str | None = None
     text: str | None = None
-    fields: dict[str, str] = field(default_factory=dict)
+    fields: dict[str, object] = field(default_factory=dict)
     limit: int = 20
     offset: int = 0
     include_local: bool = False
@@ -698,18 +838,31 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
             }
         )
         for term in terms:
-            disjuncts = "(idx.title_norm LIKE ? OR idx.authors_norm LIKE ? OR idx.tags_norm LIKE ?"
-            params.extend([f"%{term}%"] * 3)
+            disjuncts = (
+                "(idx.title_norm LIKE ? OR idx.authors_norm LIKE ? OR idx.tags_norm LIKE ? "
+                "OR idx.body_norm LIKE ? OR EXISTS ("
+                "SELECT 1 FROM entry_fields f WHERE f.entry_id = idx.id "
+                f"AND f.field_key NOT IN ({_TEXT_FIELD_EXCLUDED_SQL}) "
+                "AND f.value_norm LIKE ? ESCAPE '\\')"
+            )
+            params.extend(
+                [f"%{term}%", f"%{term}%", f"%{term}%", f"%{term}%",
+                 f"%{_like_literal(term)}%"]
+            )
             for identifier in identifiers:
                 disjuncts += f" OR {_IDENTIFIERS_MATCH}"
                 params.append(f'%"{identifier}"%')
             clauses.append(disjuncts + ")")
     for field_key, field_value in query.fields.items():
+        conditions, operands = _field_filter_parts(field_value)
         clauses.append(
             "EXISTS (SELECT 1 FROM entry_fields f "
-            "WHERE f.entry_id = idx.id AND f.field_key = ? AND f.value_norm = ?)"
+            "WHERE f.entry_id = idx.id AND f.field_key = ? AND "
+            + " AND ".join(conditions)
+            + ")"
         )
-        params.extend([normalize_field_key(field_key), normalize_field_value(field_value)])
+        params.append(normalize_field_key(field_key))
+        params.extend(operands)
 
     where = " AND ".join(clauses) if clauses else "1"
     base_sql = f"""

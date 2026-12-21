@@ -112,6 +112,46 @@ def test_search_excludes_notes_from_index(manager: IndexManager) -> None:
     assert payload["total_works"] == 0
 
 
+def test_scanner_reads_summary_body(fixture_library: Path) -> None:
+    entries = {entry.entry_id: entry for entry in Scanner(fixture_library).scan().entries}
+    wiley = entries[WILEY_ENTRY_ID]
+    assert "harvests power from humidity" in wiley.body
+    assert "humidity" in wiley.body_norm
+
+
+def test_text_search_matches_summary_md_body(manager: IndexManager) -> None:
+    payload = annex_lib_search(manager, text="distillation")
+    assert payload["total_works"] == 1
+    assert payload["works"][0]["versions"][0]["title"] == "Quantum Chemistry"
+
+    payload = annex_lib_search(manager, text="humidity")
+    assert payload["total_works"] == 1
+    assert payload["works"][0]["work_id"] == WORK_ID
+
+
+def test_text_search_matches_chinese_summary_md_body(
+    fixture_library: Path, tmp_path: Path
+) -> None:
+    library = tmp_path / "ChineseSummary"
+    shutil.copytree(fixture_library, library, symlinks=True)
+    summary = library / "Misc/20261121T125651.861611Z/summary.md"
+    summary.write_text(
+        summary.read_text(encoding="utf-8") + "\n\n独特的中文摘要词汇\n",
+        encoding="utf-8",
+    )
+
+    manager = IndexManager(
+        index=Index(tmp_path / "chinese-summary.sqlite3", library), watch=False
+    )
+    manager.start()
+    try:
+        payload = annex_lib_search(manager, text="独特的中文摘要词汇")
+        assert payload["total_works"] == 1
+        assert payload["works"][0]["work_id"] == "20261121T125651.861611Z"
+    finally:
+        manager.stop()
+
+
 def test_wiley_pdf_placeholder_reports_local_state(manager: IndexManager) -> None:
     payload = annex_lib_search(manager, doi=WILEY_DOI, include_local_status=True)
     version = payload["works"][0]["versions"][0]

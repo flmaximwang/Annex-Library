@@ -143,6 +143,7 @@ class Entry:
     identifiers: dict = field(default_factory=dict)
     extra: dict = field(default_factory=dict)
     fields: dict[str, object] = field(default_factory=dict)
+    body: str = ""
     attachments: list[Attachment] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
 
@@ -161,6 +162,10 @@ class Entry:
     @property
     def tag_norms(self) -> list[str]:
         return [normalize_tag(tag) for tag in self.tags if normalize_tag(tag)]
+
+    @property
+    def body_norm(self) -> str:
+        return normalize_text(self.body)
 
     @property
     def work_key(self) -> str:
@@ -661,6 +666,12 @@ class Scanner:
 
         fields = {key: value for key, value in loaded.items() if key != "sources"}
 
+        body = ""
+        if summary_path is not None:
+            raw_body, body_error = self._read(summary_path)
+            if not body_error:
+                body = raw_body
+
         exclude = {meta_path}
         if summary_path is not None:
             exclude.add(summary_path)
@@ -688,6 +699,7 @@ class Scanner:
                 identifiers=identifiers,
                 extra=extra,
                 fields=fields,
+                body=body,
                 attachments=self._attachments(files, exclude=exclude),
                 warnings=warnings,
             ),

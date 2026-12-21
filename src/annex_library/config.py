@@ -27,6 +27,7 @@ ENV_PORT = "ANNEX_LIBRARY_PORT"
 ENV_HTTP_PATH = "ANNEX_LIBRARY_HTTP_PATH"
 ENV_TOKEN = "ANNEX_LIBRARY_TOKEN"
 ENV_STATELESS = "ANNEX_LIBRARY_STATELESS"
+ENV_AUTO_PUSH = "ANNEX_LIBRARY_AUTO_PUSH"
 
 INDEX_FILENAME = "index-v1.sqlite3"
 
@@ -327,6 +328,7 @@ class Config:
     library_root: Path
     index_path: Path
     watch: bool = True
+    auto_push: bool = False
 
     @classmethod
     def from_env(
@@ -343,7 +345,22 @@ class Config:
         idx = Path(index_path).expanduser() if index_path else default_index_path(resolved_root)
         watch_env = os.environ.get(ENV_WATCH, "1").strip().lower()
         watch = watch_env not in {"0", "false", "no", "off"}
-        return cls(library_root=resolved_root, index_path=idx.resolve(), watch=watch)
+        auto_push_env = os.environ.get(ENV_AUTO_PUSH, "").strip().lower()
+        if auto_push_env in {"1", "true", "yes", "on"}:
+            auto_push = True
+        elif auto_push_env in {"0", "false", "no", "off", ""}:
+            auto_push = False
+        else:
+            raise ValueError(
+                f"{ENV_AUTO_PUSH} must be a boolean (1/true/yes/on or 0/false/no/off): "
+                f"{auto_push_env!r}"
+            )
+        return cls(
+            library_root=resolved_root,
+            index_path=idx.resolve(),
+            watch=watch,
+            auto_push=auto_push,
+        )
 
     def check(self) -> None:
         """Validate the configuration before any work is attempted."""

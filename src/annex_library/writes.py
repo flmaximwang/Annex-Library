@@ -12,6 +12,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import unicodedata
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -129,6 +130,265 @@ def _write_thread_lock(path: Path) -> threading.RLock:
         return lock
 
 
+def _require_archive_root(root: Path) -> None:
+    if _git(root, "rev-parse", "--show-prefix").stdout.strip():
+        raise WriteError("invalid_argument", "Archive writes require the root of a Git checkout")
+
+
+def _require_idle_git(root: Path, git_dir: Path) -> None:
+    if any(
+        (git_dir / name).exists()
+        for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")
+    ):
+        raise WriteError("conflict", "Finish the active Git operation before writing the archive")
+    if _git(root, "ls-files", "--unmerged").stdout:
+        raise WriteError("conflict", "Resolve the unmerged Git index before writing the archive")
+
+
+def _validate_sync_args(remote: str | None, direction: object, content: object) -> None:
+    if not isinstance(direction, str) or direction not in {"both", "push", "pull"}:
+        raise WriteError(
+            "invalid_argument",
+            'direction must be one of "both", "push", or "pull"',
+        )
+    if not isinstance(content, bool):
+        raise WriteError("invalid_argument", "content must be a boolean")
+    if remote is None:
+        return
+    if not isinstance(remote, str) or not remote.strip():
+        raise WriteError("invalid_argument", "remote must be a nonempty string")
+    if remote.startswith("-"):
+        raise WriteError("invalid_argument", "remote must not start with '-'")
+    if any(
+        character.isspace() or unicodedata.category(character).startswith("C")
+        for character in remote
+    ):
+        raise WriteError(
+            "invalid_argument",
+            "remote must not contain whitespace or control characters",
+        )
+
+
+def _list_remotes(root: Path) -> list[str]:
+    output = _git(root, "remote").stdout.decode("utf-8", errors="replace")
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def _annex_initialized(root: Path, git_dir: Path) -> bool:
+    if (git_dir / "annex").is_dir():
+        return True
+    result = _git(root, "config", "--get", "annex.uuid", check=False)
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def _current_head(root: Path) -> str | None:
+    result = _git(root, "rev-parse", "--verify", "HEAD", check=False)
+    if result.returncode:
+        return None
+    value = result.stdout.decode("utf-8", errors="replace").strip()
+    return value or None
+
+
+def _current_branch(root: Path) -> str | None:
+    result = _git(root, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
+    if result.returncode:
+        return None
+    value = result.stdout.decode("utf-8", errors="replace").strip()
+    return value or None
+
+
+def _has_upstream(root: Path) -> bool:
+    result = _git(
+        root,
+        "rev-parse",
+        "--abbrev-ref",
+        "--symbolic-full-name",
+        "@{upstream}",
+        check=False,
+    )
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def _run_sync_git(root: Path, *args: str) -> subprocess.CompletedProcess:
+    result = _git(root, *args, check=False)
+    if result.returncode:
+        detail = (
+            result.stderr.decode(errors="replace").strip()
+            or result.stdout.decode(errors="replace").strip()
+        )
+        raise WriteError("git_failed", f"git {' '.join(args[:2])} failed: {detail}")
+    return result
+
+
+def _sync_annex(
+    root: Path,
+    *,
+    remote: str | None,
+    direction: str,
+    content: bool,
+) -> None:
+    suffix = ["--content" if content else "--no-content"]
+    if remote is not None:
+        suffix.append(remote)
+    if direction in {"pull", "both"}:
+        _run_sync_git(root, "annex", "pull", *suffix)
+    if direction in {"push", "both"}:
+        _run_sync_git(root, "annex", "push", *suffix)
+
+
+def _sync_plain_git(
+    root: Path,
+    *,
+    remote: str | None,
+    direction: str,
+    remotes: list[str],
+) -> str:
+    target_remote = (
+        remote
+        if remote is not None
+        else ("origin" if "origin" in remotes else remotes[0])
+    )
+    upstream = _has_upstream(root)
+    branch = _current_branch(root)
+    if direction in {"pull", "both"}:
+        if remote is None and upstream:
+            _run_sync_git(root, "pull", "--ff-only")
+        else:
+            result = _git(root, "pull", "--ff-only", target_remote, check=False)
+            if result.returncode and branch:
+                result = _git(
+                    root, "pull", "--ff-only", target_remote, branch, check=False
+                )
+            if result.returncode:
+                detail = (
+                    result.stderr.decode(errors="replace").strip()
+                    or result.stdout.decode(errors="replace").strip()
+                )
+                raise WriteError("git_failed", f"git pull failed: {detail}")
+    if direction in {"push", "both"}:
+        if remote is None and upstream:
+            _run_sync_git(root, "push")
+        else:
+            _run_sync_git(root, "push", target_remote, "HEAD")
+    return target_remote
+
+
+def _sync_locked(
+    manager: IndexManager,
+    root: Path,
+    git_dir: Path,
+    *,
+    remote: str | None,
+    direction: str,
+    content: bool,
+    refresh_index: bool = True,
+) -> dict:
+    remotes = _list_remotes(root)
+    if remote is not None:
+        exists = _git(root, "remote", "get-url", "--", remote, check=False)
+        if exists.returncode:
+            raise WriteError("not_found", f"No such Git remote: {remote}")
+    elif not remotes:
+        raise WriteError(
+            "no_remote",
+            "No Git remotes are configured for this Library checkout",
+        )
+
+    is_annex = _annex_initialized(root, git_dir)
+    before_sha = _current_head(root)
+    if is_annex:
+        _sync_annex(root, remote=remote, direction=direction, content=content)
+        effective_remote: str | list[str] = (
+            remote if remote is not None else list(remotes)
+        )
+    else:
+        effective_remote = _sync_plain_git(
+            root,
+            remote=remote,
+            direction=direction,
+            remotes=remotes,
+        )
+    after_sha = _current_head(root)
+    changed = before_sha != after_sha
+    result = {
+        "status": "synced",
+        "direction": direction,
+        "remote": effective_remote,
+        "annex": is_annex,
+        "content": content,
+        "head_before": before_sha,
+        "head_after": after_sha,
+        "updated": changed,
+    }
+    if refresh_index:
+        should_refresh = direction in {"pull", "both"} or changed
+        if not should_refresh:
+            try:
+                should_refresh = manager.is_stale()
+            except Exception:
+                should_refresh = True
+        if should_refresh:
+            try:
+                manager.refresh_now()
+            except Exception as exc:
+                result["status"] = "synced_index_pending"
+                result["index_error"] = str(exc)
+    return result
+
+
+def sync_archive(
+    manager: IndexManager,
+    *,
+    remote: str | None = None,
+    direction: str = "both",
+    content: bool = True,
+) -> dict:
+    """Synchronize the Library checkout with configured Git/git-annex remotes."""
+    _validate_sync_args(remote, direction, content)
+    root = manager.index.library_root
+    git_dir = Path(
+        os.fsdecode(_git(root, "rev-parse", "--absolute-git-dir").stdout.rstrip(b"\r\n"))
+    )
+    _require_archive_root(root)
+    lock_path = git_dir / "annex-library-write.lock"
+    with _write_thread_lock(lock_path):
+        with lock_path.open("a+b") as lock:
+            with exclusive_file_lock(lock):
+                with manager._lock:
+                    _require_idle_git(root, git_dir)
+                    return _sync_locked(
+                        manager,
+                        root,
+                        git_dir,
+                        remote=remote,
+                        direction=direction,
+                        content=content,
+                    )
+
+
+def _auto_push(manager: IndexManager, root: Path, git_dir: Path, result: dict) -> dict:
+    try:
+        pushed = _sync_locked(
+            manager,
+            root,
+            git_dir,
+            remote=None,
+            direction="push",
+            content=True,
+            refresh_index=False,
+        )
+    except Exception as exc:
+        result["push"] = {"status": "failed", "error": str(exc)}
+        return result
+    result["push"] = {
+        "status": "pushed",
+        "remote": pushed["remote"],
+        "annex": pushed["annex"],
+        "updated": pushed["updated"],
+    }
+    return result
+
+
 def execute_write(
     manager: IndexManager,
     operation: str,
@@ -144,8 +404,7 @@ def execute_write(
         effective_request_id = request_id
     root = manager.index.library_root
     git_dir = Path(os.fsdecode(_git(root, "rev-parse", "--absolute-git-dir").stdout.rstrip(b"\r\n")))
-    if _git(root, "rev-parse", "--show-prefix").stdout.strip():
-        raise WriteError("invalid_argument", "Archive writes require the root of a Git checkout")
+    _require_archive_root(root)
     request_key = hashlib.sha256(effective_request_id.encode()).hexdigest()
     try:
         payload_digest = hashlib.sha256(_json({"operation": operation, **payload})).hexdigest()
@@ -164,10 +423,7 @@ def execute_write(
                             {"request_id": effective_request_id, **replay},
                             replayed=True,
                         )
-                    if any((git_dir / name).exists() for name in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply")):
-                        raise WriteError("conflict", "Finish the active Git operation before writing the archive")
-                    if _git(root, "ls-files", "--unmerged").stdout:
-                        raise WriteError("conflict", "Resolve the unmerged Git index before writing the archive")
+                    _require_idle_git(root, git_dir)
                     plan = prepare(root)
                     if not plan.records and not plan.attachments and not plan.texts:
                         manager.refresh_now()
@@ -178,7 +434,7 @@ def execute_write(
                             **plan.locator,
                         }
                     sha = _commit(root, plan, operation, request_key, payload_digest)
-                    return _publish(
+                    committed = _publish(
                         manager,
                         {
                             "commit_sha": sha,
@@ -187,6 +443,9 @@ def execute_write(
                         },
                         replayed=False,
                     )
+                    if getattr(manager, "auto_push", False):
+                        return _auto_push(manager, root, git_dir, committed)
+                    return committed
 
 
 def _commit(root: Path, plan: WritePlan, operation: str, request_key: str, payload: str) -> str:

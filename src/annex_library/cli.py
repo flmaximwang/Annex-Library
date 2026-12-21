@@ -309,7 +309,11 @@ def _build_manager(namespace: argparse.Namespace) -> IndexManager:
         config.check()
     except (FileNotFoundError, ValueError) as exc:
         raise CLIError("config", str(exc), exit_code=2) from exc
-    return IndexManager(index=Index(config.index_path, config.library_root), watch=False)
+    return IndexManager(
+        index=Index(config.index_path, config.library_root),
+        watch=False,
+        auto_push=config.auto_push,
+    )
 
 
 def run(namespace: argparse.Namespace) -> dict:

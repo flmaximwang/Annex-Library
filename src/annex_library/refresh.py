@@ -28,6 +28,7 @@ class IndexManager:
     poll_interval: float = 2.0
     check_interval: float = 0.5
     watch: bool = True
+    auto_push: bool = False
     state: RefreshState = field(default_factory=RefreshState)
     _thread: threading.Thread | None = None
     _stop: threading.Event = field(default_factory=threading.Event)

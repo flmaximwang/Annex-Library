@@ -22,7 +22,7 @@ from .normalize import clean_tag, parse_iso_date, validate_tag_syntax
 from .refresh import IndexManager
 from .spec import SpecError, load_spec
 from .validation import check_catalog, parse_strict_iso_date
-from .writes import WriteError, edit_record, save_record, tag_records
+from .writes import WriteError, edit_record, save_record, sync_archive, tag_records
 
 TOOL_SEARCH = "annex-lib-search"
 TOOL_TAGS = "annex-lib-tags"
@@ -31,6 +31,7 @@ TOOL_SAVE = "annex-lib-save"
 TOOL_EDIT = "annex-lib-edit"
 TOOL_CHECK = "annex-lib-check"
 TOOL_EXTRACT_METADATA = "annex-lib-extract-metadata"
+TOOL_SYNC = "annex-lib-sync"
 
 
 class ToolError(Exception):
@@ -515,3 +516,22 @@ def annex_lib_extract_metadata(
         "local_only": result["local_only"],
         "warnings": result["warnings"],
     }
+
+
+def annex_lib_sync(
+    manager: IndexManager,
+    *,
+    remote: str | None = None,
+    direction: str = "both",
+    content: bool = True,
+) -> dict:
+    """Synchronize commits and optional git-annex content with configured remotes."""
+    try:
+        return sync_archive(
+            manager,
+            remote=remote,
+            direction=direction,
+            content=content,
+        )
+    except WriteError as exc:
+        raise ToolError(str(exc), code=exc.code, detail=exc.detail) from exc

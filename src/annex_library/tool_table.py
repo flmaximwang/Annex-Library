@@ -23,6 +23,7 @@ from .tools import (
     annex_lib_locate_attachments,
     annex_lib_save,
     annex_lib_search,
+    annex_lib_sync,
     annex_lib_tag,
     annex_lib_tags,
 )
@@ -422,6 +423,40 @@ TOOLS: tuple[ToolSpec, ...] = (
             ),
         ),
         handler=annex_lib_extract_metadata,
+    ),
+    ToolSpec(
+        name="annex-lib-sync",
+        title="Synchronize the Library with Git remotes",
+        description=(
+            "Pull and/or push Git commits and git-annex content between this Library "
+            "checkout and its configured remote(s). direction defaults to both; use push "
+            "or pull for one-way sync. content controls whether annexed file contents are "
+            "transferred (default true). remote defaults to origin/first remote for plain "
+            "Git and all configured remotes for git-annex. Unrelated dirty worktree files "
+            "are never committed."
+        ),
+        schema_name="sync_tool",
+        params=(
+            Param(
+                "remote",
+                "string",
+                nullable=True,
+                description="Git remote name; defaults to configured remotes.",
+            ),
+            Param(
+                "direction",
+                "string",
+                default="both",
+                description='Sync direction: "both" (pull then push), "push", or "pull".',
+            ),
+            Param(
+                "content",
+                "boolean",
+                default=True,
+                description="Transfer git-annex file contents as well as Git metadata.",
+            ),
+        ),
+        handler=annex_lib_sync,
     ),
 )
 

@@ -78,6 +78,7 @@ EXPECTED_TOOLS = {
     "annex-lib-save",
     "annex-lib-edit",
     "annex-lib-extract-metadata",
+    "annex-lib-sync",
 }
 assert {spec.name for spec in TOOLS} == EXPECTED_TOOLS
 

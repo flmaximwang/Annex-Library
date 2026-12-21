@@ -162,6 +162,15 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             f"(default: {DEFAULT_SESSION_IDLE_TIMEOUT:g}; <=0 disables)"
         ),
     )
+    parser.add_argument(
+        "--auto-push",
+        action="store_true",
+        default=False,
+        help=(
+            "Push committed writes to the configured remote(s) "
+            "(default: $ANNEX_LIBRARY_AUTO_PUSH or disabled)"
+        ),
+    )
     return parser.parse_args(argv)
 
 
@@ -202,6 +211,7 @@ def main(argv: list[str] | None = None) -> int:
     manager = IndexManager(
         index=Index(config.index_path, config.library_root),
         watch=False if args.no_watch else config.watch,
+        auto_push=bool(args.auto_push or config.auto_push),
     )
     try:
         if args.rebuild:

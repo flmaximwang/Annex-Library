@@ -534,10 +534,18 @@ def annex_lib_edit(
     path: str,
     revision: str,
     field_updates: dict,
+    staged_files: list[str] | None = None,
     request_id: str | None = None,
 ) -> dict:
     try:
-        return edit_record(manager, path, revision, field_updates, request_id)
+        return edit_record(
+            manager,
+            path,
+            revision,
+            field_updates,
+            request_id,
+            staged_files=staged_files,
+        )
     except WriteError as exc:
         raise ToolError(str(exc), code=exc.code, detail=exc.detail) from exc
 

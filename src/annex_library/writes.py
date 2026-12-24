@@ -616,6 +616,36 @@ def _merge_extracted(fields: dict, extracted: dict) -> None:
         fields["sources"] = merged
 
 
+def _stage_files(
+    staged_files: list[str] | None,
+    temp_dir: Path,
+) -> tuple[dict[str, Path], Path | None]:
+    """Copy staged file paths into ``temp_dir`` and return ``(staged, first_pdf)``.
+
+    Files are copied with :func:`shutil.copyfile` so raw image bytes (EXIF
+    headers included) reach git-annex exactly as staged.
+    """
+    staged: dict[str, Path] = {}
+    first_pdf: Path | None = None
+    for raw in staged_files or []:
+        source = Path(raw)
+        if not source.is_absolute() or not source.is_file():
+            raise WriteError("invalid_argument", f"Expected an absolute path to a readable staged file: {raw}")
+        if source.name.startswith(".") or source.name in {".", ".."} or any(ord(ch) < 32 for ch in source.name):
+            raise WriteError("invalid_argument", f"Invalid staged attachment name: {source.name}")
+        if source.name in staged:
+            raise WriteError("conflict", f"Duplicate staged attachment name: {source.name}")
+        copy = temp_dir / source.name
+        try:
+            shutil.copyfile(source, copy)
+        except OSError as exc:
+            raise WriteError("invalid_argument", f"Cannot read staged attachment: {raw}") from exc
+        staged[source.name] = copy
+        if first_pdf is None and source.suffix.casefold() == ".pdf":
+            first_pdf = copy
+    return staged, first_pdf
+
+
 def save_record(
     manager: IndexManager,
     metadata: dict,
@@ -666,24 +696,7 @@ def save_record(
         )
 
     with tempfile.TemporaryDirectory(prefix="annex-library-stage-") as temp:
-        staged: dict[str, Path] = {}
-        first_pdf: Path | None = None
-        for raw in staged_files or []:
-            source = Path(raw)
-            if not source.is_absolute() or not source.is_file():
-                raise WriteError("invalid_argument", f"Expected an absolute path to a readable staged file: {raw}")
-            if source.name.startswith(".") or source.name in {".", ".."} or any(ord(ch) < 32 for ch in source.name):
-                raise WriteError("invalid_argument", f"Invalid staged attachment name: {source.name}")
-            if source.name in staged:
-                raise WriteError("conflict", f"Duplicate staged attachment name: {source.name}")
-            copy = Path(temp) / source.name
-            try:
-                shutil.copyfile(source, copy)
-            except OSError as exc:
-                raise WriteError("invalid_argument", f"Cannot read staged attachment: {raw}") from exc
-            staged[source.name] = copy
-            if first_pdf is None and source.suffix.casefold() == ".pdf":
-                first_pdf = copy
+        staged, first_pdf = _stage_files(staged_files, Path(temp))
 
         # Extract / enrich missing metadata from staged PDF and/or online lookup.
         if first_pdf is not None or col_spec.classification in {"doi", "isbn"}:
@@ -998,6 +1011,8 @@ def edit_record(
     revision: str,
     field_updates: dict,
     request_id: str | None,
+    *,
+    staged_files: list[str] | None = None,
 ) -> dict:
     if not isinstance(field_updates, dict):
         raise WriteError("invalid_argument", "field_updates must be a JSON object")
@@ -1020,13 +1035,73 @@ def edit_record(
         immutable.add("DOI")
     if immutable & field_updates.keys():
         raise WriteError("invalid_argument", "Catalog identifiers are fixed by the archive path")
-    return execute_write(
-        manager,
-        "edit",
-        request_id,
-        {"path": meta_path, "revision": revision, "field_updates": field_updates},
-        lambda root: _prepare_edit(root, collection, bundle, meta_path, summary_path, revision, field_updates, spec=spec),
-    )
+    with tempfile.TemporaryDirectory(prefix="annex-library-stage-") as temp:
+        staged, _ = _stage_files(staged_files, Path(temp))
+        # Keep the payload identical to the pre-staged_files shape unless files were staged,
+        # so existing request_id replays keep matching their committed digest.
+        payload: dict[str, object] = {
+            "path": meta_path,
+            "revision": revision,
+            "field_updates": field_updates,
+        }
+        if staged:
+            payload["attachments"] = {name: _digest(p) for name, p in staged.items()}
+        return execute_write(
+            manager,
+            "edit",
+            request_id,
+            payload,
+            lambda root: _prepare_edit(
+                root,
+                collection,
+                bundle,
+                meta_path,
+                summary_path,
+                revision,
+                field_updates,
+                spec=spec,
+                staged=staged,
+            ),
+        )
+
+
+def _apply_edit_updates(
+    updated: dict, fields: dict, field_updates: dict, *, meta_path: str
+) -> None:
+    """Apply edit-time transforms (``observations`` append, tag cleaning) to ``updated``."""
+    observations = field_updates.get("observations")
+    if isinstance(observations, dict) and set(observations.keys()) == {"$append"}:
+        current = fields.get("observations")
+        if current is None:
+            base: list = []
+        elif isinstance(current, list):
+            base = list(current)
+        else:
+            raise WriteError(
+                "validation_failed",
+                "Existing observations must be a JSON list before appending",
+                path=meta_path,
+            )
+        to_append = observations["$append"]
+        if isinstance(to_append, dict):
+            updated["observations"] = [*base, to_append]
+        elif isinstance(to_append, list):
+            updated["observations"] = [*base, *to_append]
+        else:
+            raise WriteError(
+                "validation_failed",
+                "observations.$append must be an observation object or a list of observation objects",
+                path=meta_path,
+            )
+    if (
+        "tags" in field_updates
+        and isinstance(updated.get("tags"), list)
+        and all(
+            isinstance(item, str) and validate_tag_syntax(item) is None
+            for item in updated["tags"]
+        )
+    ):
+        updated["tags"] = clean_tags(updated["tags"])
 
 
 def _prepare_edit(
@@ -1039,6 +1114,7 @@ def _prepare_edit(
     field_updates: dict,
     *,
     spec: CatalogSpec,
+    staged: dict[str, Path] | None = None,
 ) -> WritePlan:
     source = _ensure_safe(root, meta_path)
     if source.is_symlink() or not source.is_file():
@@ -1067,21 +1143,16 @@ def _prepare_edit(
         raise WriteError("validation_failed", "metadata.json must be a JSON object", path=meta_path)
 
     updated = {**fields, **field_updates}
-    if (
-        "tags" in field_updates
-        and isinstance(updated.get("tags"), list)
-        and all(
-            isinstance(item, str) and validate_tag_syntax(item) is None
-            for item in updated["tags"]
-        )
-    ):
-        updated["tags"] = clean_tags(updated["tags"])
+    _apply_edit_updates(updated, fields, field_updates, meta_path=meta_path)
     existing = validate_metadata(bundle, collection, fields, spec=spec, metadata_path=meta_path)
     problems = [
         problem
         for problem in validate_metadata(bundle, collection, updated, spec=spec, metadata_path=meta_path)
         if problem.get("severity") == "error"
-        and (problem not in existing or problem["rule"].rsplit(".", 1)[-1] in field_updates)
+        and (
+            problem not in existing
+            or any(part in field_updates for part in problem["rule"].split(".")[1:])
+        )
     ]
     if problems:
         raise WriteError("validation_failed", "Record metadata failed validation", diagnostics=problems)
@@ -1092,7 +1163,16 @@ def _prepare_edit(
         "record_path": summary_path,
         "metadata_path": meta_path,
     }
-    return WritePlan(locator, {meta_path: render_metadata(updated)} if updated != fields else {})
+    plan = WritePlan(locator, {meta_path: render_metadata(updated)} if updated != fields else {})
+    if staged:
+        col_spec = spec.collection(collection)
+        asset_prefix = (
+            f"{bundle}/{col_spec.assets_dir}"
+            if col_spec is not None and col_spec.assets_dir
+            else bundle
+        )
+        _plan_attachments(root, plan, asset_prefix, staged, meta_path=meta_path, record=summary_path)
+    return plan
 
 
 def _git_blob_sha(data: bytes) -> str:

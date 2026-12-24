@@ -402,12 +402,33 @@ TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec(
         name="annex-lib-edit",
         title="Patch one catalog record",
-        description="Patch metadata.json of one catalog record by path or short entry_id using a search result's revision.",
+        description=(
+            "Patch metadata.json of one catalog record by path or short entry_id using a "
+            "search result's revision. Append observations with field_updates "
+            "{\"observations\": {\"$append\": <observation object or list>}} (or replace the "
+            "list wholesale), and optionally add staged files (for example JPEG observations) "
+            "to the bundle's assets directory in the same atomic commit."
+        ),
         schema_name="edit_tool",
         params=(
             Param("path", "string", required=True, description="Record path, bundle path, or short entry_id."),
             Param("revision", "string", required=True, description="Content revision of metadata.json from search."),
-            Param("field_updates", "object", required=True, description="Field updates as a JSON object."),
+            Param(
+                "field_updates",
+                "object",
+                required=True,
+                description=(
+                    "Field updates as a JSON object; use {\"observations\": {\"$append\": "
+                    "<object or list>}} to append observations."
+                ),
+            ),
+            Param(
+                "staged_files",
+                "array",
+                items="string",
+                description="Absolute staged file path to add to the bundle; repeat the flag for several files.",
+                nullable=True,
+            ),
             Param(
                 "request_id",
                 "string",

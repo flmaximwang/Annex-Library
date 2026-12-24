@@ -178,11 +178,11 @@ guidance.
 
 The server binds loopback by default, and binding a non-loopback host without a
 token is refused (exit code 2) unless `--allow-remote-no-auth` is explicitly
-passed. Because `annex-lib-save`, `annex-lib-edit`, and `annex-lib-tag`
-operate on local Git / git-annex state (and `staged_files` local paths), remote
-access must use Bearer authentication over a trusted network (Tailscale, an SSH
-tunnel, or an HTTPS reverse proxy) and never be exposed raw to the public
-internet. See
+passed. Because `annex-lib-save`, `annex-lib-edit`, `annex-lib-delete`, and
+`annex-lib-tag` operate on local Git / git-annex state (and `staged_files` local
+paths), remote access must use Bearer authentication over a trusted network
+(Tailscale, an SSH tunnel, or an HTTPS reverse proxy) and never be exposed raw
+to the public internet. See
 [`docs/PERSISTENT-SERVER.md`](docs/PERSISTENT-SERVER.md) for complete macOS
 `launchd` and Linux `systemd` service setup.
 
@@ -212,6 +212,11 @@ annex-lib tag --library /path/to/Library \
   --add Projects/4N课题 --request-id add-4n-project
 annex-lib tag --library /path/to/Library \
   --rename-from Projects/Old --rename-to Projects/New --request-id rename-projects
+
+# Delete one or more entries atomically (git rm only; preserves Git history & annex objects)
+annex-lib delete --library /path/to/Library \
+  --paths DOI-10.1002_smll.202311661 \
+  --revisions <metadata_json_sha1> --request-id delete-1
 
 # Export the current search page as links plus manifest.json (CLI-only)
 annex-lib search --library /path/to/Library --tags Projects/4N课题 \
@@ -289,6 +294,7 @@ silently. Top-level directories omitted from `config.json` are ignored by
 | `annex-lib-check` | Report archive structure and metadata issues for a Library-relative `path` or the full checkout. |
 | `annex-lib-save` | Archive a prepared entry (`metadata.json` + `summary.md`) in any collection configured in `config.json`. `metadata.collection` is required; `metadata.body` is optional (defaults to empty `summary.md`). Generates missing IDs according to `auto_id` and accepts explicit IDs when `allow_explicit` is true. Automatically extracts PDF metadata and enriches online via Crossref/OpenLibrary when fields are missing unless `--local` / `local=true` is passed. `staged_files` are absolute paths and `request_id` makes retries replay-safe. |
 | `annex-lib-edit` | Apply `field_updates` to `metadata.json` at `path` or short `entry_id` with the expected `revision` and a stable `request_id`. Placeholder fields referenced by the collection's `bundle` / `entry_id` templates are immutable. |
+| `annex-lib-delete` | Delete one or more catalog bundles (`metadata.json`, `summary.md`, and all tracked attachments in each bundle) in one atomic Git commit using `git rm` only (preserving Git history and git-annex objects). Pairs each entry in `paths` positionally with its expected `metadata.json` SHA-1 in `revisions`, supports replay-safe `request_id`, and refuses bundles with local changes or untracked files. |
 | `annex-lib-extract-metadata` | Inspect a local PDF (or Library bundle) to extract catalog metadata locally and, unless `--local` / `local=true` is set, query Crossref or OpenLibrary when bibliography fields are missing. |
 
 The CLI also provides `status` (report resolved Library, index, and freshness)

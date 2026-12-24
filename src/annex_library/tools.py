@@ -23,13 +23,14 @@ from .normalize import clean_tag, parse_iso_date, validate_tag_syntax
 from .refresh import IndexManager
 from .spec import SpecError, load_spec
 from .validation import check_catalog, parse_strict_iso_date
-from .writes import WriteError, edit_record, save_record, sync_archive, tag_records
+from .writes import WriteError, delete_records, edit_record, save_record, sync_archive, tag_records
 
 TOOL_SEARCH = "annex-lib-search"
 TOOL_TAGS = "annex-lib-tags"
 TOOL_TAG = "annex-lib-tag"
 TOOL_SAVE = "annex-lib-save"
 TOOL_EDIT = "annex-lib-edit"
+TOOL_DELETE = "annex-lib-delete"
 TOOL_CHECK = "annex-lib-check"
 TOOL_EXTRACT_METADATA = "annex-lib-extract-metadata"
 TOOL_SYNC = "annex-lib-sync"
@@ -545,6 +546,25 @@ def annex_lib_edit(
             field_updates,
             request_id,
             staged_files=staged_files,
+        )
+    except WriteError as exc:
+        raise ToolError(str(exc), code=exc.code, detail=exc.detail) from exc
+
+
+def annex_lib_delete(
+    manager: IndexManager,
+    *,
+    paths: list[str],
+    revisions: list[str],
+    request_id: str | None = None,
+) -> dict:
+    """Delete one or more catalog bundles in one atomic Git commit."""
+    try:
+        return delete_records(
+            manager,
+            paths=paths,
+            revisions=revisions,
+            request_id=request_id,
         )
     except WriteError as exc:
         raise ToolError(str(exc), code=exc.code, detail=exc.detail) from exc

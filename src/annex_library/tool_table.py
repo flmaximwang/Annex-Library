@@ -18,6 +18,7 @@ from .refresh import IndexManager
 from .tools import (
     ToolError,
     annex_lib_check,
+    annex_lib_delete,
     annex_lib_edit,
     annex_lib_extract_metadata,
     annex_lib_locate_attachments,
@@ -453,6 +454,49 @@ TOOLS: tuple[ToolSpec, ...] = (
             ),
         ),
         handler=annex_lib_edit,
+    ),
+    ToolSpec(
+        name="annex-lib-delete",
+        title="Delete one or more catalog entries",
+        description=(
+            "Delete one or more catalog bundles (metadata.json, summary.md, and all "
+            "tracked attachments inside each bundle) in one atomic Git commit using "
+            "git rm. Preserves Git history and git-annex objects so deletions remain "
+            "recoverable via git revert. Each entry in paths (record path, bundle path, "
+            "metadata.json/summary.md path, or short entry_id) must be paired positionally "
+            "with its expected metadata.json Git blob SHA-1 revision from search. Refuses "
+            "bundles with uncommitted local changes or untracked files."
+        ),
+        schema_name="delete_tool",
+        params=(
+            Param(
+                "paths",
+                "array",
+                items="string",
+                required=True,
+                description=(
+                    "Record path, bundle path, metadata.json/summary.md path, or short "
+                    "entry_id; repeat for batch deletion."
+                ),
+            ),
+            Param(
+                "revisions",
+                "array",
+                items="string",
+                required=True,
+                description=(
+                    "Expected metadata.json Git blob SHA-1 from search, paired "
+                    "positionally with paths (one per path); repeat for batch deletion."
+                ),
+            ),
+            Param(
+                "request_id",
+                "string",
+                nullable=True,
+                description="Idempotency key for replay-safe retries (auto-generated when omitted).",
+            ),
+        ),
+        handler=annex_lib_delete,
     ),
     ToolSpec(
         name="annex-lib-extract-metadata",

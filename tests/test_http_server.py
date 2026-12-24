@@ -77,6 +77,7 @@ EXPECTED_TOOLS = {
     "annex-lib-check",
     "annex-lib-save",
     "annex-lib-edit",
+    "annex-lib-delete",
     "annex-lib-extract-metadata",
     "annex-lib-sync",
 }

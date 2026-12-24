@@ -12,7 +12,7 @@ Every catalog record lives inside a bundle directory under a collection enabled 
    - `annex-lib check` requires **both** `metadata.json` and `summary.md` in every bundle of an enabled collection (missing either is an `error`).
 2. **Short `entry_id`:**
    - Every entry carries a collection-scoped short `entry_id` rendered from `collections.<Name>.entry_id` (for example `DOI-10.1002_smll.202311661`, `ISBN-978-0-12-457551-X`, `20261121T125651.861607Z`, `BV1YZ4b6gEjv`).
-   - `annex-lib attachments`, `annex-lib edit`, and `annex-lib search` accept short `entry_id` values as well as bundle/record paths.
+   - `annex-lib attachments`, `annex-lib edit`, `annex-lib delete`, `annex-lib tag`, and `annex-lib search` accept short `entry_id` values as well as bundle/record paths.
 3. **Allowlist scanning (no filename guessing):**
    - Only bundles containing `metadata.json` and/or `summary.md` are catalog entries. Unrelated files (`assets/`, `skill/`, `*-notes.md`, chapter distillations, PDFs without `metadata.json` in a non-checked directory, etc.) are attachments or non-catalog files, never synthesized into fake records from filenames.
    - However, a bundle directory under an enabled collection that has files (such as a bare PDF) without `metadata.json` or `summary.md` reports an `error` in `annex-lib check`.

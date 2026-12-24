@@ -55,6 +55,8 @@ class WritePlan:
     records: dict[str, bytes] = field(default_factory=dict)
     attachments: dict[str, Path] = field(default_factory=dict)
     texts: dict[str, Path] = field(default_factory=dict)
+    deletes: set[str] = field(default_factory=set)
+    prune_dirs: set[str] = field(default_factory=set)
 
 
 def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -482,7 +484,12 @@ def execute_write(
                 )
             _require_idle_git(root, git_dir)
             plan = prepare(root)
-            if not plan.records and not plan.attachments and not plan.texts:
+            if (
+                not plan.records
+                and not plan.attachments
+                and not plan.texts
+                and not plan.deletes
+            ):
                 manager.refresh_now()
                 return {
                     "status": "unchanged",
@@ -509,18 +516,59 @@ def execute_write(
     return committed
 
 
+def _prune_empty_dirs(root: Path, relative_dirs: set[str]) -> None:
+    """Remove empty directories left under deleted bundles and empty ancestors up to root."""
+    for rel in sorted(
+        relative_dirs, key=lambda path: len(PurePosixPath(path).parts), reverse=True
+    ):
+        target = _ensure_safe(root, rel)
+        if target.is_dir() and not target.is_symlink():
+            for current, _dirs, _files in os.walk(target, topdown=False):
+                current_path = Path(current)
+                if current_path.is_symlink():
+                    continue
+                try:
+                    if not any(current_path.iterdir()):
+                        current_path.rmdir()
+                except OSError:
+                    pass
+        for parent in target.parents:
+            if parent == root or not parent.is_relative_to(root):
+                break
+            if parent.is_symlink() or not parent.is_dir():
+                break
+            try:
+                if any(parent.iterdir()):
+                    break
+                parent.rmdir()
+            except OSError:
+                break
+
+
 def _commit(root: Path, plan: WritePlan, operation: str, request_key: str, payload: str) -> str:
-    paths = sorted(plan.records.keys() | plan.attachments.keys() | plan.texts.keys())
+    write_paths = sorted(plan.records.keys() | plan.attachments.keys() | plan.texts.keys())
+    delete_paths = sorted(plan.deletes)
+    overlap = set(write_paths) & set(delete_paths)
+    if overlap:
+        first = sorted(overlap)[0]
+        raise WriteError("conflict", f"Path cannot be both written and deleted: {first}", path=first)
+    all_paths = sorted(set(write_paths) | set(delete_paths))
+
     backups: dict[str, bytes | None] = {}
     made_dirs = set()
-    for path in paths:
+    for path in write_paths:
         _clean_path(root, path)
         dest = root / path
         if dest.is_symlink() or (dest.exists() and not stat.S_ISREG(dest.stat().st_mode)):
             raise WriteError("conflict", f"Expected a regular archive file at {path}")
         backups[path] = dest.read_bytes() if dest.exists() else None
+    for path in delete_paths:
+        _clean_path(root, path)
+        if not _git(root, "ls-files", "-z", "--", path).stdout:
+            raise WriteError("conflict", f"Expected a tracked archive file at {path}", path=path)
 
     touched = []
+    rm_started = False
     before_head = _git(root, "rev-parse", "HEAD").stdout
     encoded = base64.urlsafe_b64encode(_json(plan.locator)).decode()
     message = (
@@ -530,7 +578,7 @@ def _commit(root: Path, plan: WritePlan, operation: str, request_key: str, paylo
         f"Annex-Library-Locator: {encoded}"
     )
     try:
-        for relative in paths:
+        for relative in write_paths:
             dest = root / relative
             for folder in dest.parents:
                 if folder == root or folder.exists():
@@ -553,33 +601,56 @@ def _commit(root: Path, plan: WritePlan, operation: str, request_key: str, paylo
             for relative in plan.attachments:
                 if not _git(root, "annex", "lookupkey", "--", relative).stdout.strip():
                     raise WriteError("git_failed", f"Attachment was not staged in git-annex: {relative}")
-        _git(root, "commit", "--only", "-m", message, "--", *paths)
+        if delete_paths:
+            rm_started = True
+            _git(root, "rm", "--", *delete_paths)
+        _git(root, "commit", "--only", "-m", message, "--", *all_paths)
     except BaseException as exc:
         committed = _committed(root, request_key, payload)
         if committed is not None:
+            if plan.prune_dirs:
+                _prune_empty_dirs(root, plan.prune_dirs)
             return committed["commit_sha"]
-        if touched:
+        if touched or rm_started:
             if _git(root, "rev-parse", "HEAD").stdout != before_head:
-                raise WriteError("recovery_required", "HEAD changed while the archive write failed", paths=touched) from exc
-            rollback = _git(root, "reset", "--quiet", "HEAD", "--", *touched, check=False)
+                raise WriteError(
+                    "recovery_required",
+                    "HEAD changed while the archive write failed",
+                    paths=touched + (delete_paths if rm_started else []),
+                ) from exc
             try:
-                if rollback.returncode:
-                    raise OSError(rollback.stderr.decode(errors="replace"))
-                for relative in touched:
-                    dest = root / relative
-                    previous = backups[relative]
-                    if previous is None:
-                        dest.unlink(missing_ok=True)
-                    else:
-                        dest.write_bytes(previous)
-                for folder in sorted(made_dirs, key=lambda path: len(path.parts), reverse=True):
-                    if folder.is_dir() and not any(folder.iterdir()):
-                        folder.rmdir()
+                if touched:
+                    rollback = _git(root, "reset", "--quiet", "HEAD", "--", *touched, check=False)
+                    if rollback.returncode:
+                        raise OSError(rollback.stderr.decode(errors="replace"))
+                    for relative in touched:
+                        dest = root / relative
+                        previous = backups[relative]
+                        if previous is None:
+                            dest.unlink(missing_ok=True)
+                        else:
+                            dest.write_bytes(previous)
+                    for folder in sorted(made_dirs, key=lambda path: len(path.parts), reverse=True):
+                        if folder.is_dir() and not any(folder.iterdir()):
+                            folder.rmdir()
+                if rm_started:
+                    reset_rm = _git(root, "reset", "--quiet", "HEAD", "--", *delete_paths, check=False)
+                    if reset_rm.returncode:
+                        raise OSError(reset_rm.stderr.decode(errors="replace"))
+                    restore_rm = _git(root, "checkout", "HEAD", "--", *delete_paths, check=False)
+                    if restore_rm.returncode:
+                        raise OSError(restore_rm.stderr.decode(errors="replace"))
             except OSError as cleanup:
-                raise WriteError("recovery_required", str(cleanup), paths=touched) from exc
+                raise WriteError(
+                    "recovery_required",
+                    str(cleanup),
+                    paths=touched + (delete_paths if rm_started else []),
+                ) from exc
         if isinstance(exc, OSError):
             raise WriteError("write_failed", str(exc)) from exc
         raise
+    if plan.prune_dirs:
+        _prune_empty_dirs(root, plan.prune_dirs)
     return _git(root, "rev-parse", "HEAD").stdout.decode().strip()
 
 
@@ -994,6 +1065,12 @@ def _resolve_edit_target(
         )
 
     if "/" not in cleaned:
+        if spec.enabled(cleaned):
+            raise WriteError(
+                "invalid_argument",
+                f"Expected a catalog record path or entry_id, not collection root {cleaned!r}",
+                path=cleaned,
+            )
         raise WriteError("not_found", f"No catalog record for {cleaned!r}", path=cleaned)
 
     # Path-based fallback when index lookup missed (e.g., deleted or unindexed file).
@@ -1685,3 +1762,284 @@ def tag_records(
         return WritePlan(locator, records)
 
     return execute_write(manager, "tag", request_id, payload, prepare)
+
+
+def _resolve_delete_target(
+    manager: IndexManager,
+    path: str,
+    *,
+    spec: CatalogSpec,
+) -> tuple[str, str, str, str, dict | None]:
+    """Resolve a path or short ``entry_id`` to ``(collection, bundle, meta_path, summary_path, record)``."""
+    cleaned = path.strip().rstrip("/")
+    if not cleaned or "\x00" in cleaned:
+        raise WriteError("invalid_argument", "Expected a Library-relative record path or entry_id")
+    parts = cleaned.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise WriteError("invalid_argument", "Expected a Library-relative record path or entry_id")
+
+    if "/" in cleaned:
+        collection = parts[0]
+        if not spec.enabled(collection):
+            raise WriteError(
+                "collection_disabled",
+                f"Collection {collection} is not enabled by config.json",
+                path=cleaned,
+            )
+        scope = catalog_scope(cleaned, spec=spec)
+        if not scope:
+            raise WriteError(
+                "invalid_argument",
+                "Expected a Library-relative catalog record path",
+                path=cleaned,
+            )
+
+    with manager.index.reading():
+        record = lookup_by_path(manager.index, cleaned)
+
+    if record is not None:
+        collection = record["collection"]
+        if not spec.enabled(collection):
+            raise WriteError(
+                "collection_disabled",
+                f"Collection {collection} is not enabled by config.json",
+                path=cleaned,
+            )
+        bundle = record["bundle"]
+        meta_path = record["extra"].get("metadata_path") or f"{bundle}/{METADATA_FILE}"
+        summary_path = record["record_path"] or f"{bundle}/{RECORD_FILE}"
+        return collection, bundle, meta_path, summary_path, record
+
+    if "/" not in cleaned:
+        if spec.enabled(cleaned):
+            raise WriteError(
+                "invalid_argument",
+                f"Expected a catalog record path or entry_id, not collection root {cleaned!r}",
+                path=cleaned,
+            )
+        raise WriteError("not_found", f"No catalog record for {cleaned!r}", path=cleaned)
+
+    if cleaned.endswith(f"/{METADATA_FILE}") or cleaned.endswith(f"/{RECORD_FILE}"):
+        bundle = PurePosixPath(cleaned).parent.as_posix()
+    else:
+        bundle = cleaned
+    collection = bundle.split("/", 1)[0]
+    col_spec = spec.collection(collection)
+    if col_spec is None:
+        raise WriteError(
+            "collection_disabled",
+            f"Collection {collection} is not enabled by config.json",
+            path=cleaned,
+        )
+    if len(bundle.split("/")) != 1 + col_spec.bundle_depth:
+        raise WriteError(
+            "invalid_argument",
+            "Expected a Library-relative catalog record path",
+            path=cleaned,
+        )
+    return collection, bundle, f"{bundle}/{METADATA_FILE}", f"{bundle}/{RECORD_FILE}", None
+
+
+def delete_records(
+    manager: IndexManager,
+    *,
+    paths: list[str],
+    revisions: list[str],
+    request_id: str | None = None,
+) -> dict:
+    """Delete one or more catalog bundles in one atomic Git commit (``git rm`` only)."""
+    if (
+        not isinstance(paths, list)
+        or not paths
+        or not all(isinstance(path, str) and path.strip() for path in paths)
+    ):
+        raise WriteError(
+            "invalid_argument",
+            "paths must be a non-empty list of record paths or entry_ids",
+        )
+    if (
+        not isinstance(revisions, list)
+        or not revisions
+        or not all(
+            isinstance(revision, str) and re.fullmatch(r"[0-9a-f]{40}", revision)
+            for revision in revisions
+        )
+    ):
+        raise WriteError(
+            "invalid_argument",
+            "revisions must be a non-empty list of 40-character Git blob SHA-1 revisions",
+        )
+    if len(paths) != len(revisions):
+        raise WriteError(
+            "invalid_argument",
+            "revisions must have the same length as paths",
+        )
+
+    normalized_paths: list[str] = []
+    for raw_path in paths:
+        cleaned = raw_path.strip().rstrip("/")
+        if not cleaned or "\x00" in cleaned:
+            raise WriteError(
+                "invalid_argument",
+                "Expected a Library-relative record path or entry_id",
+            )
+        if any(part in {"", ".", ".."} for part in cleaned.split("/")):
+            raise WriteError(
+                "invalid_argument",
+                "Expected a Library-relative record path or entry_id",
+            )
+        normalized_paths.append(cleaned)
+
+    try:
+        spec = load_spec(manager.index.library_root)
+    except SpecError as exc:
+        raise WriteError("invalid_config", str(exc)) from exc
+
+    payload = {
+        "paths": normalized_paths,
+        "revisions": list(revisions),
+    }
+
+    def prepare(root: Path) -> WritePlan:
+        manager.ensure_fresh()
+        resolved_revisions: dict[str, str] = {}
+        deletes: set[str] = set()
+        prune_dirs: set[str] = set()
+        deleted_items: list[dict] = []
+
+        for raw_path, expected_revision in zip(normalized_paths, revisions):
+            collection, bundle, meta_path, summary_path, record = _resolve_delete_target(
+                manager, raw_path, spec=spec
+            )
+            col_spec = spec.collection(collection)
+            if col_spec is None:
+                raise WriteError(
+                    "collection_disabled",
+                    f"Collection {collection} is not enabled by config.json",
+                    path=raw_path,
+                )
+            if len(bundle.split("/")) != 1 + col_spec.bundle_depth:
+                raise WriteError(
+                    "invalid_argument",
+                    "Expected a Library-relative catalog record path",
+                    path=raw_path,
+                )
+            if bundle in resolved_revisions:
+                if resolved_revisions[bundle] != expected_revision:
+                    raise WriteError(
+                        "invalid_argument",
+                        f"Conflicting revisions provided for the same record: {meta_path}",
+                        path=meta_path,
+                    )
+                continue
+            resolved_revisions[bundle] = expected_revision
+
+            meta_dest = _ensure_safe(root, meta_path)
+            if not (meta_dest.exists() or meta_dest.is_symlink()):
+                if record is not None:
+                    raise WriteError(
+                        "conflict",
+                        "The selected record moved or was removed",
+                        path=meta_path,
+                    )
+                raise WriteError(
+                    "not_found",
+                    f"No catalog record for {raw_path!r}",
+                    path=raw_path,
+                )
+            if meta_dest.is_symlink() or not meta_dest.is_file():
+                raise WriteError(
+                    "conflict",
+                    f"Expected a regular archive file at {meta_path}",
+                    path=meta_path,
+                )
+
+            data = meta_dest.read_bytes()
+            current_revision = _git_blob_sha(data)
+            if expected_revision != current_revision:
+                raise WriteError(
+                    "conflict",
+                    "The record changed since search",
+                    path=meta_path,
+                    revision=current_revision,
+                )
+
+            bundle_status = _git(
+                root,
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--",
+                bundle,
+            ).stdout
+            if bundle_status:
+                raise WriteError(
+                    "conflict",
+                    f"Archive bundle has local changes or untracked files: {bundle}",
+                    path=bundle,
+                )
+
+            raw_tracked = _git(root, "ls-files", "-z", "--", bundle).stdout
+            prefix = bundle + "/"
+            tracked_files = sorted(
+                tracked_path
+                for item in raw_tracked.split(b"\0")
+                if item
+                and (tracked_path := item.decode("utf-8", "surrogateescape")).startswith(
+                    prefix
+                )
+            )
+            if not tracked_files or meta_path not in tracked_files:
+                raise WriteError(
+                    "conflict",
+                    f"Archive bundle is not tracked in Git: {bundle}",
+                    path=bundle,
+                )
+            for tracked_path in tracked_files:
+                _ensure_safe(root, tracked_path)
+
+            if record is not None:
+                entry_id = record["entry_id"]
+            else:
+                try:
+                    parsed = json.loads(data.decode("utf-8"))
+                    fields = parsed if isinstance(parsed, dict) else {}
+                except (UnicodeError, json.JSONDecodeError):
+                    fields = {}
+                entry_id = _entry_id_for_target(
+                    manager,
+                    root,
+                    collection=collection,
+                    bundle=bundle,
+                    meta_path=meta_path,
+                    summary_path=summary_path,
+                    data=data,
+                    fields=fields,
+                    spec=spec,
+                )
+
+            deletes.update(tracked_files)
+            prune_dirs.add(bundle)
+            deleted_items.append(
+                {
+                    "entry_id": entry_id,
+                    "collection": collection,
+                    "bundle": bundle,
+                    "record_path": summary_path,
+                    "metadata_path": meta_path,
+                    "revision": current_revision,
+                    "removed_files": tracked_files,
+                }
+            )
+
+        locator = {
+            "deleted": deleted_items,
+            "summary": {
+                "deleted": len(deleted_items),
+                "removed_files": len(deletes),
+            },
+        }
+        return WritePlan(locator, deletes=deletes, prune_dirs=prune_dirs)
+
+    return execute_write(manager, "delete", request_id, payload, prepare)

@@ -104,6 +104,13 @@ validated as a finite WGS-84 pair, and any object carrying ``date`` is
 validated as strict ISO ``YYYY-MM-DD`` (``metadata.gps.invalid`` /
 ``metadata.date.invalid``). Unknown fields are always preserved without
 error.
+
+``annex-lib-delete`` deletes one or more catalog bundles in one atomic Git
+commit using ``git rm`` only (preserving Git history and git-annex objects
+for recovery via ``git revert``). Each target in ``paths`` must be paired
+positionally with its expected ``metadata.json`` SHA-1 in ``revisions``;
+bundles with uncommitted local changes or untracked files are rejected with
+``conflict``.
 """
 
 

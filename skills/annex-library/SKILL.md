@@ -78,13 +78,14 @@ preset under `presets/`. Schema-1 checkouts must be migrated with
 | `check` | Read-only structural validation of one path or the whole checkout against `config.json`. |
 | `save` | Archive one prepared bundle (`metadata.json` + `summary.md`) in any collection. |
 | `edit` | Patch `metadata.json` of one existing record by path or short `entry_id`. |
+| `delete` | Delete one or more catalog bundles in one atomic Git commit (`git rm` only) with mandatory per-entry `revision` checks. |
 | `extract-metadata` | Extract PDF metadata locally and optionally look up Crossref / OpenLibrary. |
 | `status` | Report the resolved Library, index and freshness. |
 | `rebuild` | Force a full rescan and atomic rebuild of the SQLite index, then print status. |
 
 `--metadata`, `--field-updates`, `--fields`, and `--bbox` take inline JSON,
 `@path/to/file.json`, or `-` for stdin. `--tags`, `--staged-files`, `--paths`,
-`--add`, `--remove`, and `--set-tags` are repeatable for lists. `search` also
+`--revisions`, `--add`, `--remove`, and `--set-tags` are repeatable for lists. `search` also
 accepts repeatable `--field KEY=VALUE` filters and CLI-only `--fmt table` with
 `--keys title,collection,...` for a human-readable listing; `tags` accepts
 CLI-only `--fmt tree`; automation should keep the default JSON.
@@ -214,7 +215,7 @@ Rules that follow from this:
 
 ### 5.1 `--request-id` is mandatory in practice
 
-Always pass `--request-id` (1–256 chars) on `save`, `edit`, and `tag`. Reuse the
+Always pass `--request-id` (1–256 chars) on `save`, `edit`, `delete`, and `tag`. Reuse the
 exact same `--request-id` and payload on retry (`replayed: true` on committed
 replay). Reusing a `request_id` with a different payload fails with `conflict`.
 
@@ -300,6 +301,26 @@ Attachments (`--staged-files`, repeated):
   remaining segment casing.
 * `--request-id` is mandatory; all modified `metadata.json` files are committed
   in one atomic Git commit.
+
+### 5.5 delete
+
+* `--paths` accepts a short `entry_id`, bundle path, `summary.md`, or
+  `metadata.json` path; repeat it for batch deletion in one atomic Git commit.
+* `--revisions` is required and pairs positionally 1-to-1 with `--paths`: each
+  value must be the 40-hex `revision` (`metadata.json` Git blob SHA-1) returned
+  by `search`. Length mismatches or conflicting revisions for the same bundle
+  fail with `invalid_argument`; stale revisions fail with `conflict`.
+* Deletion runs `git rm` only and commits the removal of all tracked files in
+  each targeted bundle, pruning any empty bundle/parent directories afterwards.
+  Git history and git-annex objects are preserved so deletions can be recovered
+  with `git revert` (or cleaned later via `git annex unused`).
+* Any targeted bundle with uncommitted local changes or untracked files fails
+  with `conflict` without modifying anything; unrelated dirty files elsewhere in
+  the checkout are untouched.
+* Pass `--request-id` for replay-safe retries: retrying with the same
+  `request_id`, `paths`, and `revisions` after a committed deletion returns
+  `replayed: true` with the committed locator even though the bundles are no
+  longer on disk.
 
 ## 6. Output & exit codes
 

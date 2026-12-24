@@ -1,10 +1,14 @@
-"""GPS observation indexing and spatial search for ``annex-lib-search``.
+"""Generic GPS indexing and spatial search for ``annex-lib-search``.
 
 These tests build a disposable schema-2 Library of biota-style records whose
 ``metadata.json`` carries an ``observations`` list (WGS-84 ``lat``/``lon``,
 ``date``, ``alt_m``, ``gps_raw``, ``asset``, ``source``, ``score`` and
 ``place``), then exercise ``bbox`` and ``near`` + ``radius_km`` search through
-:mod:`annex_library.index`, :mod:`annex_library.tools` and the CLI.
+:mod:`annex_library.index`, :mod:`annex_library.tools` and the CLI. Additional
+tests prove the index is generic: top-level ``lat``/``lon``, nested coordinate
+objects and arbitrary object arrays (including non-``observations`` field
+names) are all geocoded without any hardcoded field name, and dotted
+``fields`` filters index scalar sub-fields of nested objects/object arrays.
 """
 
 from __future__ import annotations
@@ -297,42 +301,45 @@ def test_haversine_distance_matches_known_values_and_is_symmetric() -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_entry_observations_table_is_populated_with_parsed_fields(library: Path) -> None:
+def test_entry_gps_table_is_populated_for_any_metadata_location(library: Path) -> None:
     idx = Index(library.parent / "obs.sqlite3", library)
     idx.build()
     try:
         rows = idx.conn.execute(
-            "SELECT position, obs_date, lat, lon, alt_m, gps_raw, asset, source, score, "
-            "place, place_norm FROM entry_observations o JOIN entries e ON e.id = o.entry_id "
+            "SELECT field, position, lat, lon, alt_m FROM entry_gps g "
+            "JOIN entries e ON e.id = g.entry_id "
             "WHERE e.entry_id = 'AN-panthera-tigris' ORDER BY position"
         ).fetchall()
+        assert [row["field"] for row in rows] == ["observations", "observations"]
         assert [row["position"] for row in rows] == [0, 1]
         first = dict(rows[0])
-        assert first["obs_date"] == "2025-05-01"
         assert first["lat"] == TAIZHOU[0]
         assert first["lon"] == TAIZHOU[1]
         assert first["alt_m"] == 12.5
-        assert first["gps_raw"] == "N28.675619 E121.431817"
-        assert first["asset"] == "tiger-taizhou.jpg"
-        assert first["source"] == "camera-trap"
-        assert first["score"] == 0.91
-        assert first["place"] == "台州 Taizhou"
-        assert first["place_norm"] == "台州 taizhou"
-        assert dict(rows[1])["place_norm"] == "杭州 hangzhou zhejiang"
+        assert dict(rows[1])["lat"] == HANGZHOU[0]
+        assert dict(rows[1])["lon"] == HANGZHOU[1]
 
-        # An observation without coordinates is still indexed as a row.
+        # An observation without coordinates contributes no GPS row at all.
         no_gps_rows = idx.conn.execute(
-            "SELECT lat, lon, place FROM entry_observations o "
-            "JOIN entries e ON e.id = o.entry_id WHERE e.entry_id = 'AN-vulpes-vulpes'"
-        ).fetchall()
-        assert [(row["lat"], row["lon"], row["place"]) for row in no_gps_rows] == [
-            (None, None, "Unknown field site")
-        ]
+            "SELECT count(*) FROM entry_gps g JOIN entries e ON e.id = g.entry_id "
+            "WHERE e.entry_id = 'AN-vulpes-vulpes'"
+        ).fetchone()[0]
+        assert no_gps_rows == 0
+
+        # Every table in the schema is generic: the legacy hardcoded table is gone.
+        tables = {
+            row[0]
+            for row in idx.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        assert "entry_gps" in tables
+        assert "entry_observations" not in tables
     finally:
         idx.close()
 
 
-def test_entries_without_observations_have_no_rows_and_invalid_values_are_skipped(
+def test_entries_without_coordinates_have_no_gps_rows_and_invalid_values_are_skipped(
     library: Path, tmp_path: Path
 ) -> None:
     idx = Index(tmp_path / "invalid-obs.sqlite3", library)
@@ -360,25 +367,19 @@ def test_entries_without_observations_have_no_rows_and_invalid_values_are_skippe
         manager.start()
         try:
             rows = manager.index.conn.execute(
-                "SELECT position, lat, lon, alt_m, score FROM entry_observations o "
-                "JOIN entries e ON e.id = o.entry_id "
+                "SELECT position, lat, lon, alt_m FROM entry_gps g "
+                "JOIN entries e ON e.id = g.entry_id "
                 "WHERE e.entry_id = 'AN-invalid-observations' ORDER BY position"
             ).fetchall()
-            # "not a dict" is skipped; the other five dicts are stored, with
-            # only the last carrying valid coordinates.
-            assert [row["position"] for row in rows] == [1, 2, 3, 4, 5]
-            assert [(row["lat"], row["lon"]) for row in rows] == [
-                (None, None),
-                (None, None),
-                (None, None),
-                (None, None),
-                (28.0, 121.0),
-            ]
+            # Only the last dict carries valid finite in-range coordinates; the
+            # non-dict item, string/boolean coordinates and out-of-range pairs
+            # are skipped, and non-numeric alt_m becomes NULL.
+            assert [row["position"] for row in rows] == [5]
+            assert [(row["lat"], row["lon"]) for row in rows] == [(28.0, 121.0)]
             assert rows[-1]["alt_m"] is None
-            assert rows[-1]["score"] is None
 
             none_rows = manager.index.conn.execute(
-                "SELECT count(*) FROM entry_observations o JOIN entries e ON e.id = o.entry_id "
+                "SELECT count(*) FROM entry_gps g JOIN entries e ON e.id = g.entry_id "
                 "WHERE e.entry_id = 'AN-no-observations'"
             ).fetchone()[0]
             assert none_rows == 0
@@ -386,6 +387,202 @@ def test_entries_without_observations_have_no_rows_and_invalid_values_are_skippe
             manager.stop()
     finally:
         idx.close()
+
+
+# --------------------------------------------------------------------------- #
+# Generic GPS extraction (no hardcoded field name)
+# --------------------------------------------------------------------------- #
+
+
+def _gps_library(tmp_path: Path, bundles: dict[str, dict]) -> Index:
+    """Build a disposable index whose bundles carry arbitrary metadata shapes."""
+    root = tmp_path / "GenericLibrary"
+    root.mkdir(parents=True, exist_ok=True)
+    _git(root, "init", "-q", ".")
+    _write_json(root, "config.json", CONFIG)
+    _write(root, "README.md", "# Generic GPS Library\n")
+    for bundle, metadata in bundles.items():
+        _add_bundle(root, bundle, metadata)
+    _commit(root, "fixture: generic gps")
+    idx = Index(tmp_path / "generic.sqlite3", root)
+    idx.build()
+    return idx
+
+
+def test_top_level_lat_lon_is_indexed_and_searchable(tmp_path: Path) -> None:
+    # Shanghai coordinates at the top level of metadata.json.
+    idx = _gps_library(
+        tmp_path,
+        {
+            "Animals/top-level": {
+                "id": "top-level",
+                "title": "Top level coordinates",
+                "captured": "2026-01-01",
+                "lat": 31.2304,
+                "lon": 121.4737,
+                "alt_m": 4.5,
+            },
+        },
+    )
+    try:
+        rows = idx.conn.execute(
+            "SELECT field, position, lat, lon, alt_m FROM entry_gps g "
+            "JOIN entries e ON e.id = g.entry_id WHERE e.entry_id = 'AN-top-level'"
+        ).fetchall()
+        assert [tuple(row) for row in rows] == [("", -1, 31.2304, 121.4737, 4.5)]
+        assert _work_ids(idx, bbox=SHANGHAI_BBOX) == ["AN-top-level"]
+        assert _work_ids(idx, near=(31.2304, 121.4737), radius_km=1.0) == ["AN-top-level"]
+    finally:
+        idx.close()
+
+
+def test_top_level_nested_location_object_is_indexed_and_searchable(tmp_path: Path) -> None:
+    idx = _gps_library(
+        tmp_path,
+        {
+            "Animals/nested-location": {
+                "id": "nested-location",
+                "title": "Nested location object",
+                "captured": "2026-01-01",
+                "location": {
+                    "lat": TAIZHOU[0],
+                    "lon": TAIZHOU[1],
+                    "place": "Taizhou coast",
+                },
+            },
+        },
+    )
+    try:
+        rows = idx.conn.execute(
+            "SELECT field, position, lat, lon FROM entry_gps g "
+            "JOIN entries e ON e.id = g.entry_id WHERE e.entry_id = 'AN-nested-location'"
+        ).fetchall()
+        assert [tuple(row) for row in rows] == [
+            ("location", -1, TAIZHOU[0], TAIZHOU[1])
+        ]
+        assert _work_ids(idx, bbox=TAIZHOU_BBOX) == ["AN-nested-location"]
+        assert _work_ids(idx, near=TAIZHOU, radius_km=1.0) == ["AN-nested-location"]
+        # Nested scalar sub-fields are addressable under dotted keys.
+        assert _work_ids(idx, fields={"location.place": "Taizhou coast"}) == [
+            "AN-nested-location"
+        ]
+        assert _work_ids(
+            idx, fields={"location.place": {"contains": "taizhou"}}
+        ) == ["AN-nested-location"]
+        # Free text matches nested scalar values too.
+        assert _work_ids(idx, text="Taizhou coast") == ["AN-nested-location"]
+    finally:
+        idx.close()
+
+
+def test_arbitrary_object_array_is_geocoded_and_addressable_by_dotted_fields(
+    tmp_path: Path,
+) -> None:
+    idx = _gps_library(
+        tmp_path,
+        {
+            "Animals/visits": {
+                "id": "visits",
+                "title": "Visits array",
+                "captured": "2026-01-01",
+                "visits": [
+                    {
+                        "lat": TAIZHOU[0],
+                        "lon": TAIZHOU[1],
+                        "note": "morning survey",
+                        "source": "camera-trap",
+                        "score": 0.62,
+                    },
+                    {
+                        "lat": HANGZHOU[0],
+                        "lon": HANGZHOU[1],
+                        "note": "evening survey",
+                        "source": "plantnet",
+                        "score": 0.91,
+                    },
+                ],
+            },
+        },
+    )
+    try:
+        rows = idx.conn.execute(
+            "SELECT position, lat, lon FROM entry_gps g "
+            "JOIN entries e ON e.id = g.entry_id WHERE e.entry_id = 'AN-visits' "
+            "ORDER BY position"
+        ).fetchall()
+        assert [tuple(row) for row in rows] == [
+            (0, TAIZHOU[0], TAIZHOU[1]),
+            (1, HANGZHOU[0], HANGZHOU[1]),
+        ]
+        assert _work_ids(idx, bbox=TAIZHOU_BBOX) == ["AN-visits"]
+        assert _work_ids(idx, near=HANGZHOU, radius_km=1.0) == ["AN-visits"]
+        # Dotted fields filtering over the object array.
+        assert _work_ids(idx, fields={"visits.note": {"contains": "morning"}}) == [
+            "AN-visits"
+        ]
+        assert _work_ids(idx, fields={"visits.source": "plantnet"}) == ["AN-visits"]
+        assert _work_ids(
+            idx, fields={"visits.source": "plantnet", "visits.score": {"gte": 0.9}}
+        ) == ["AN-visits"]
+        assert _work_ids(
+            idx, fields={"visits.source": "plantnet", "visits.score": {"gte": 0.95}}
+        ) == []
+        # Free text matches scalar values inside the array.
+        assert _work_ids(idx, text="evening survey") == ["AN-visits"]
+    finally:
+        idx.close()
+
+
+def test_dotted_fields_filter_object_arrays_and_nested_objects(index: Index) -> None:
+    # observations.source and observations.score live inside the Biota array.
+    assert _work_ids(
+        index,
+        fields={"observations.source": "plantnet"},
+    ) == []
+    assert _work_ids(
+        index,
+        fields={"observations.source": "camera-trap"},
+    ) == ["AN-panthera-tigris"]
+    assert _work_ids(
+        index,
+        fields={"observations.source": "camera-trap", "observations.score": {"gte": 0.5}},
+    ) == ["AN-panthera-tigris"]
+    assert _work_ids(
+        index,
+        fields={"observations.source": "camera-trap", "observations.score": {"gte": 0.95}},
+    ) == []
+    assert _work_ids(
+        index,
+        fields={"observations.place": {"contains": "临海"}},
+    ) == []
+    assert _work_ids(
+        index,
+        fields={"observations.place": {"contains": "台州"}},
+    ) == ["AN-panthera-tigris"]
+    assert _work_ids(
+        index,
+        fields={"observation_summary.region": "Zhejiang"},
+    ) == ["AN-panthera-tigris"]
+    assert _work_ids(
+        index,
+        fields={"observation_summary.count": {"gte": 2}},
+    ) == ["AN-panthera-tigris"]
+    assert _work_ids(
+        index,
+        fields={"observations.observer.name": "L. Chen"},
+    ) == []
+    # Nested sub-fields are not confused with the top-level field name.
+    assert _work_ids(index, fields={"observations": "camera-trap"}) == []
+
+
+def test_index_module_contains_no_hardcoded_observations_logic() -> None:
+    ones = Path(__file__).resolve().parents[1] / "src" / "annex_library" / "index.py"
+    text = ones.read_text(encoding="utf-8")
+    # The only permitted occurrence is the legacy table name in the DROP list
+    # of ``Index._rewrite`` so older caches are cleaned up; no code path may
+    # hardcode the ``observations`` metadata field.
+    occurrences = [line.strip() for line in text.splitlines() if "observations" in line]
+    assert occurrences == ['"entry_observations",']
 
 
 # --------------------------------------------------------------------------- #
@@ -948,30 +1145,33 @@ def test_annex_lib_search_gps_combines_with_other_tool_filters(search_manager) -
 # --------------------------------------------------------------------------- #
 
 
-def test_v5_index_is_automatically_rebuilt_to_v6_with_observations(
-    library: Path, tmp_path: Path
+@pytest.mark.parametrize("old_version", ["5", "6"])
+def test_old_index_is_automatically_rebuilt_to_v7_with_gps(
+    library: Path, tmp_path: Path, old_version: str
 ) -> None:
-    assert SCHEMA_VERSION == 6
-    index_path = tmp_path / "v5.sqlite3"
+    assert SCHEMA_VERSION == 7
+    index_path = tmp_path / f"v{old_version}.sqlite3"
     idx = Index(index_path, library)
     idx.build()
-    assert idx.meta("schema_version") == "6"
+    assert idx.meta("schema_version") == "7"
     idx.close()
 
-    # Downgrade meta as a v5 cache would look and drop the observations table.
+    # Downgrade meta as an older cache would look and drop the GPS table (a v6
+    # cache would have had ``entry_observations`` instead).
     with sqlite3.connect(index_path) as conn:
-        conn.execute("UPDATE meta SET value = '5' WHERE key = 'schema_version'")
-        conn.execute("DROP TABLE entry_observations")
+        conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (old_version,))
+        conn.execute("DROP TABLE IF EXISTS entry_gps")
+        conn.execute("DROP TABLE IF EXISTS entry_observations")
         conn.commit()
 
     manager = IndexManager(Index(index_path, library), watch=False)
     manager.start()
     try:
-        assert manager.index.meta("schema_version") == "6"
+        assert manager.index.meta("schema_version") == "7"
         rows = manager.index.conn.execute(
-            "SELECT count(*) FROM entry_observations"
+            "SELECT count(*) FROM entry_gps"
         ).fetchone()[0]
-        assert rows >= 7
+        assert rows == 6
         payload = annex_lib_search(manager, bbox=TAIZHOU_BBOX)
         assert [work["work_id"] for work in payload["works"]] == ["AN-panthera-tigris"]
         payload = annex_lib_search(
@@ -1008,14 +1208,14 @@ def test_deleting_the_sqlite_file_and_rebuilding_gives_identical_gps_results(
         ]
         assert near_summary["filters"]["radius_km"] == 300.0
         count = rebuilt.conn.execute(
-            "SELECT count(*) FROM entry_observations"
+            "SELECT count(*) FROM entry_gps"
         ).fetchone()[0]
-        assert count >= 7
+        assert count == 6
     finally:
         rebuilt.close()
 
 
-def test_cli_rebuild_repopulates_entry_observations(
+def test_cli_rebuild_repopulates_entry_gps(
     library: Path, tmp_path: Path, capsys
 ) -> None:
     index_path = tmp_path / "cli-rebuild.sqlite3"
@@ -1037,9 +1237,9 @@ def test_cli_rebuild_repopulates_entry_observations(
     assert [work["work_id"] for work in payload["works"]] == ["AN-panthera-tigris"]
 
     with sqlite3.connect(index_path) as conn:
-        conn.execute("DELETE FROM entry_observations")
+        conn.execute("DELETE FROM entry_gps")
         conn.commit()
-        assert conn.execute("SELECT count(*) FROM entry_observations").fetchone()[0] == 0
+        assert conn.execute("SELECT count(*) FROM entry_gps").fetchone()[0] == 0
 
     assert (
         cli.main(
@@ -1055,8 +1255,8 @@ def test_cli_rebuild_repopulates_entry_observations(
     )
     capsys.readouterr()
     with sqlite3.connect(index_path) as conn:
-        repaired = conn.execute("SELECT count(*) FROM entry_observations").fetchone()[0]
-    assert repaired >= 7
+        repaired = conn.execute("SELECT count(*) FROM entry_gps").fetchone()[0]
+    assert repaired == 6
 
     assert (
         cli.main(
@@ -1078,7 +1278,7 @@ def test_cli_rebuild_repopulates_entry_observations(
     assert [work["work_id"] for work in payload["works"]] == ["AN-panthera-tigris"]
 
 
-def test_incremental_refresh_adds_updates_and_removes_observation_rows(
+def test_incremental_refresh_adds_updates_and_removes_gps_rows(
     library: Path, tmp_path: Path
 ) -> None:
     manager = IndexManager(Index(tmp_path / "refresh-obs.sqlite3", library), watch=False)
@@ -1118,7 +1318,7 @@ def test_incremental_refresh_adds_updates_and_removes_observation_rows(
         assert _work_ids(manager.index, text="Taizhou") == []
         assert _work_ids(manager.index, text="Beijing") == ["AN-panthera-tigris"]
         stale = manager.index.conn.execute(
-            "SELECT count(*) FROM entry_observations o JOIN entries e ON e.id = o.entry_id "
+            "SELECT count(*) FROM entry_gps o JOIN entries e ON e.id = o.entry_id "
             "WHERE e.entry_id = 'AN-panthera-tigris' AND (o.lat = ? OR o.lon = ?)",
             (TAIZHOU[0], TAIZHOU[1]),
         ).fetchone()[0]
@@ -1132,7 +1332,7 @@ def test_incremental_refresh_adds_updates_and_removes_observation_rows(
             manager.index, bbox=_bbox(39.0, 41.0, 115.0, 117.0)
         ) == []
         remaining = manager.index.conn.execute(
-            "SELECT count(*) FROM entry_observations o JOIN entries e ON e.id = o.entry_id "
+            "SELECT count(*) FROM entry_gps o JOIN entries e ON e.id = o.entry_id "
             "WHERE e.entry_id = 'AN-panthera-tigris'"
         ).fetchone()[0]
         assert remaining == 0
@@ -1143,7 +1343,7 @@ def test_incremental_refresh_adds_updates_and_removes_observation_rows(
         assert manager.refresh_now() is True
         assert _work_ids(manager.index, text="New site") == []
         deleted_rows = manager.index.conn.execute(
-            "SELECT count(*) FROM entry_observations o JOIN entries e ON e.id = o.entry_id "
+            "SELECT count(*) FROM entry_gps o JOIN entries e ON e.id = o.entry_id "
             "WHERE e.entry_id = 'AN-new-arrival'"
         ).fetchone()[0]
         assert deleted_rows == 0

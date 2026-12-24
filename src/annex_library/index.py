@@ -13,12 +13,16 @@ Schema notes
 * ``entry_tags`` holds one row per tag so exact-tag AND queries are a
   ``EXISTS`` per tag instead of a scan of the JSON column.
 * ``entry_fields`` holds one normalised row per top-level metadata scalar (or
-  list element) so ``fields`` filters are an indexed ``EXISTS`` per key/value
-  pair; matching is NFKC/case-insensitive but keeps punctuation intact.
-* ``entry_observations`` holds one row per item of the ``observations`` list
-  of a record, with parsed WGS-84 coordinates so GPS ``bbox`` / ``near`` +
-  ``radius_km`` search is an indexed ``EXISTS`` plus an exact Haversine
-  predicate; ``place_norm`` also feeds free-text ``place`` matching.
+  list element) and per scalar sub-field of nested objects and object arrays
+  under dotted keys (``field.subkey``), so ``fields`` filters are an indexed
+  ``EXISTS`` per key/value pair; matching is NFKC/case-insensitive but keeps
+  punctuation intact.
+* ``entry_gps`` holds one row per WGS-84 coordinate pair found anywhere in a
+  record's metadata: top-level ``lat``/``lon``, a nested object with
+  ``lat``/``lon``, or any object array whose items carry ``lat``/``lon``. GPS
+  ``bbox`` / ``near`` + ``radius_km`` search is an indexed ``EXISTS`` plus an
+  exact Haversine predicate; the originating field name and item position are
+  kept so the source of a coordinate can be inspected.
 * ``attachments`` keeps the full tracked file list per bundle, which is why
   tracked attachments with an annex *placeholder* can still be reported.
 * Search uses deterministic SQL predicates (exact DOI, term AND, inclusive date
@@ -54,7 +58,7 @@ from ._locking import exclusive_file_lock
 from .normalize import clean_tag, normalize_doi, normalize_tag, normalize_text, validate_tag_syntax
 from .spec import load_spec
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -115,24 +119,17 @@ CREATE INDEX IF NOT EXISTS entry_fields_kv ON entry_fields(field_key, value_norm
 CREATE INDEX IF NOT EXISTS entry_fields_key_num ON entry_fields(field_key, value_num);
 CREATE INDEX IF NOT EXISTS entry_fields_entry ON entry_fields(entry_id);
 
-CREATE TABLE IF NOT EXISTS entry_observations (
+CREATE TABLE IF NOT EXISTS entry_gps (
     id INTEGER PRIMARY KEY,
     entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    field TEXT NOT NULL,
     position INTEGER NOT NULL,
-    obs_date TEXT,
-    lat REAL,
-    lon REAL,
-    alt_m REAL,
-    gps_raw TEXT,
-    asset TEXT,
-    source TEXT,
-    score REAL,
-    place TEXT,
-    place_norm TEXT
+    lat REAL NOT NULL,
+    lon REAL NOT NULL,
+    alt_m REAL
 );
-CREATE INDEX IF NOT EXISTS entry_observations_lat_lon ON entry_observations(lat, lon);
-CREATE INDEX IF NOT EXISTS entry_observations_entry ON entry_observations(entry_id);
-CREATE INDEX IF NOT EXISTS entry_observations_date ON entry_observations(obs_date);
+CREATE INDEX IF NOT EXISTS entry_gps_lat_lon ON entry_gps(lat, lon);
+CREATE INDEX IF NOT EXISTS entry_gps_entry ON entry_gps(entry_id);
 
 CREATE TABLE IF NOT EXISTS attachments (
     id INTEGER PRIMARY KEY,
@@ -417,6 +414,7 @@ class Index:
                 "entries",
                 "entry_tags",
                 "entry_fields",
+                "entry_gps",
                 "entry_observations",
                 "attachments",
                 "diagnostics",
@@ -518,7 +516,7 @@ def _populate(conn: sqlite3.Connection, scan: ScanResult) -> tuple[int, int, int
     entry_rows: list[tuple] = []
     tag_rows: list[tuple] = []
     field_rows: list[tuple] = []
-    observation_rows: list[tuple] = []
+    gps_rows: list[tuple] = []
     attachment_rows: list[tuple] = []
 
     first_pk = conn.execute("SELECT coalesce(max(id), 0) + 1 FROM entries").fetchone()[0]
@@ -560,56 +558,66 @@ def _populate(conn: sqlite3.Connection, scan: ScanResult) -> tuple[int, int, int
         for position, tag in enumerate(entry.tag_norms):
             tag_rows.append((index, tag, position))
         seen_fields: set[tuple[str, str]] = set()
+
+        def add_field(key_norm: str, item: object) -> None:
+            val_norm = normalize_field_value(item)
+            if not val_norm:
+                return
+            pair = (key_norm, val_norm)
+            if pair in seen_fields:
+                return
+            seen_fields.add(pair)
+            field_rows.append((index, key_norm, val_norm, _field_value_num(item)))
+
+        def add_sub_fields(container: dict, prefix: str) -> None:
+            """Index scalar (and scalar-list) values of a nested object under dotted keys."""
+            for sub_name, sub_value in container.items():
+                if sub_value is None:
+                    continue
+                if isinstance(sub_value, dict):
+                    continue
+                if isinstance(sub_value, (list, tuple)):
+                    sub_items: list[object] = [
+                        element
+                        for element in sub_value
+                        if element is not None
+                        and not isinstance(element, (dict, list, tuple))
+                    ]
+                else:
+                    sub_items = [sub_value]
+                sub_key_norm = normalize_field_key(sub_name)
+                if not sub_key_norm:
+                    continue
+                dotted = f"{prefix}.{sub_key_norm}"
+                for element in sub_items:
+                    add_field(dotted, element)
+
         for field_name, value in entry.fields.items():
             key_norm = normalize_field_key(field_name)
-            if not key_norm or value is None or isinstance(value, dict):
+            if not key_norm or value is None:
                 continue
-            if isinstance(value, (list, tuple)):
+            if isinstance(value, dict):
+                add_sub_fields(value, key_norm)
+            elif isinstance(value, (list, tuple)):
                 items: list[object] = [
                     item
                     for item in value
                     if item is not None and not isinstance(item, (dict, list, tuple))
                 ]
+                for item in items:
+                    add_field(key_norm, item)
+                for element in value:
+                    if isinstance(element, dict):
+                        add_sub_fields(element, key_norm)
             else:
-                items = [value]
-            for item in items:
-                val_norm = normalize_field_value(item)
-                if not val_norm:
-                    continue
-                pair = (key_norm, val_norm)
-                if pair in seen_fields:
-                    continue
-                seen_fields.add(pair)
-                field_rows.append((index, key_norm, val_norm, _field_value_num(item)))
-        raw_observations = entry.fields.get("observations")
-        if isinstance(raw_observations, list):
-            for position, observation in enumerate(raw_observations):
-                if not isinstance(observation, dict):
-                    continue
-                lat, lon = _observation_coordinates(observation)
-                raw_date = observation.get("date")
-                obs_date = (
-                    raw_date.strip()
-                    if isinstance(raw_date, str) and raw_date.strip()
-                    else None
-                )
-                place = _observation_str(observation.get("place"))
-                observation_rows.append(
-                    (
-                        index,
-                        position,
-                        obs_date,
-                        lat,
-                        lon,
-                        _observation_number(observation.get("alt_m")),
-                        _observation_str(observation.get("gps_raw")),
-                        _observation_str(observation.get("asset")),
-                        _observation_str(observation.get("source")),
-                        _observation_number(observation.get("score")),
-                        place,
-                        normalize_text(place) if place else None,
-                    )
-                )
+                add_field(key_norm, value)
+        seen_gps: set[tuple[str, int]] = set()
+        for field_name, position, lat, lon, alt_m in _extract_gps_points(entry.fields):
+            key = (field_name, position)
+            if key in seen_gps:
+                continue
+            seen_gps.add(key)
+            gps_rows.append((index, field_name, position, lat, lon, alt_m))
         for attachment in entry.attachments:
             attachment_rows.append(
                 (
@@ -637,10 +645,9 @@ def _populate(conn: sqlite3.Connection, scan: ScanResult) -> tuple[int, int, int
         field_rows,
     )
     conn.executemany(
-        "INSERT INTO entry_observations(entry_id, position, obs_date, lat, lon, alt_m, "
-        "gps_raw, asset, source, score, place, place_norm) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        observation_rows,
+        "INSERT INTO entry_gps(entry_id, field, position, lat, lon, alt_m) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        gps_rows,
     )
     conn.executemany("INSERT INTO attachments VALUES (NULL, ?, ?, ?, ?, ?, ?, ?)", attachment_rows)
     conn.executemany(
@@ -650,8 +657,8 @@ def _populate(conn: sqlite3.Connection, scan: ScanResult) -> tuple[int, int, int
     return len(entry_rows), len(attachment_rows), len(scan.diagnostics)
 
 
-def _observation_number(value: object) -> float | None:
-    """Return a finite float for a non-bool numeric observation field."""
+def _gps_number(value: object) -> float | None:
+    """Return a finite float for a non-bool numeric coordinate component."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
@@ -661,19 +668,53 @@ def _observation_number(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
-def _observation_str(value: object) -> str | None:
-    return value if isinstance(value, str) else None
+def _parse_gps_dict(obj: dict) -> tuple[float, float, float | None] | None:
+    """Parse a WGS-84 coordinate dict with ``lat``/``lon`` (and optional ``alt_m``).
 
-
-def _observation_coordinates(observation: dict) -> tuple[float | None, float | None]:
-    """Parse WGS-84 ``lat``/``lon`` only when both are finite and in range."""
-    lat = _observation_number(observation.get("lat"))
-    lon = _observation_number(observation.get("lon"))
+    Returns ``None`` unless both coordinates are finite numbers within range;
+    booleans and numeric strings are ignored.
+    """
+    lat = _gps_number(obj.get("lat"))
+    lon = _gps_number(obj.get("lon"))
     if lat is None or lon is None:
-        return (None, None)
+        return None
     if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
-        return (None, None)
-    return (lat, lon)
+        return None
+    return (lat, lon, _gps_number(obj.get("alt_m")))
+
+
+def _extract_gps_points(
+    fields: dict[str, object],
+) -> list[tuple[str, int, float, float, float | None]]:
+    """Return GPS coordinates found anywhere in one record's metadata.
+
+    Each tuple is ``(field, position, lat, lon, alt_m)`` where ``field`` is the
+    normalised top-level metadata key (``""`` for top-level coordinates) and
+    ``position`` is the list index (``-1`` when the coordinates live directly
+    in a top-level object). ``sources`` is skipped, matching ``entry.fields``.
+    """
+    points: list[tuple[str, int, float, float, float | None]] = []
+    top = _parse_gps_dict(fields)
+    if top is not None:
+        points.append(("", -1, top[0], top[1], top[2]))
+    for field_name, value in fields.items():
+        if field_name == "sources":
+            continue
+        key_norm = normalize_field_key(field_name)
+        if not key_norm:
+            continue
+        if isinstance(value, dict):
+            parsed = _parse_gps_dict(value)
+            if parsed is not None:
+                points.append((key_norm, -1, parsed[0], parsed[1], parsed[2]))
+        elif isinstance(value, (list, tuple)):
+            for position, item in enumerate(value):
+                if not isinstance(item, dict):
+                    continue
+                parsed = _parse_gps_dict(item)
+                if parsed is not None:
+                    points.append((key_norm, position, parsed[0], parsed[1], parsed[2]))
+    return points
 
 
 # --------------------------------------------------------------------------- #
@@ -962,13 +1003,11 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
                 "OR idx.body_norm LIKE ? OR EXISTS ("
                 "SELECT 1 FROM entry_fields f WHERE f.entry_id = idx.id "
                 f"AND f.field_key NOT IN ({_TEXT_FIELD_EXCLUDED_SQL}) "
-                "AND f.value_norm LIKE ? ESCAPE '\\') OR EXISTS ("
-                "SELECT 1 FROM entry_observations o WHERE o.entry_id = idx.id "
-                "AND o.place_norm LIKE ? ESCAPE '\\')"
+                "AND f.value_norm LIKE ? ESCAPE '\\')"
             )
             params.extend(
                 [f"%{term}%", f"%{term}%", f"%{term}%", f"%{term}%",
-                 f"%{_like_literal(term)}%", f"%{_like_literal(term)}%"]
+                 f"%{_like_literal(term)}%"]
             )
             for identifier in identifiers:
                 disjuncts += f" OR {_IDENTIFIERS_MATCH}"
@@ -997,7 +1036,7 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
         distance_filter = ""
         if query.bbox is not None:
             distance_filter = (
-                " AND o.lat >= ? AND o.lat <= ? AND o.lon >= ? AND o.lon <= ?"
+                " AND g.lat >= ? AND g.lat <= ? AND g.lon >= ? AND g.lon <= ?"
             )
             order_params.extend(
                 [
@@ -1010,9 +1049,9 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
         order_params.extend([lat0, lon0])
         order_by = (
             "ORDER BY ("
-            "SELECT MIN(haversine_km(o.lat, o.lon, ?, ?)) "
-            "FROM entry_observations o "
-            "WHERE o.entry_id = idx.id AND o.lat IS NOT NULL AND o.lon IS NOT NULL"
+            "SELECT MIN(haversine_km(g.lat, g.lon, ?, ?)) "
+            "FROM entry_gps g "
+            "WHERE g.entry_id = idx.id"
             + distance_filter
             + ") ASC, (idx.doi != '') DESC, idx.captured_date DESC, "
             "idx.title COLLATE NOCASE, idx.entry_id"
@@ -1103,18 +1142,18 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
 
 
 def _gps_filter(query: Query) -> tuple[str | None, list[object]]:
-    """Build one ``EXISTS`` clause over observations for ``bbox`` and/or ``near``.
+    """Build one ``EXISTS`` clause over indexed GPS points for ``bbox`` and/or ``near``.
 
-    Both conditions live in the same subquery so an observation must satisfy
-    them together when both are given, and an entry with several matching
-    observations is still returned once.
+    Both conditions live in the same subquery so one coordinate pair must
+    satisfy them together when both are given, and an entry with several
+    matching points is still returned once.
     """
     if query.bbox is None and query.near is None:
         return None, []
-    conditions: list[str] = ["o.entry_id = idx.id", "o.lat IS NOT NULL", "o.lon IS NOT NULL"]
+    conditions: list[str] = ["g.entry_id = idx.id", "g.lat IS NOT NULL", "g.lon IS NOT NULL"]
     params: list[object] = []
     if query.bbox is not None:
-        conditions.append("o.lat >= ? AND o.lat <= ? AND o.lon >= ? AND o.lon <= ?")
+        conditions.append("g.lat >= ? AND g.lat <= ? AND g.lon >= ? AND g.lon <= ?")
         params.extend(
             [
                 query.bbox["lat_min"],
@@ -1129,7 +1168,7 @@ def _gps_filter(query: Query) -> tuple[str | None, list[object]]:
         delta_lat = math.degrees(radius / EARTH_RADIUS_KM) + 1e-9
         lat_lo = max(-90.0, lat0 - delta_lat)
         lat_hi = min(90.0, lat0 + delta_lat)
-        conditions.append("o.lat >= ? AND o.lat <= ?")
+        conditions.append("g.lat >= ? AND g.lat <= ?")
         params.extend([lat_lo, lat_hi])
         if lat_lo > -90.0 and lat_hi < 90.0:
             cos_lat = math.cos(math.radians(max(abs(lat_lo), abs(lat_hi))))
@@ -1139,18 +1178,18 @@ def _gps_filter(query: Query) -> tuple[str | None, list[object]]:
                     lon_lo = lon0 - delta_lon
                     lon_hi = lon0 + delta_lon
                     if lon_lo >= -180.0 and lon_hi <= 180.0:
-                        conditions.append("o.lon >= ? AND o.lon <= ?")
+                        conditions.append("g.lon >= ? AND g.lon <= ?")
                         params.extend([lon_lo, lon_hi])
                     elif lon_lo < -180.0:
-                        conditions.append("(o.lon >= ? OR o.lon <= ?)")
+                        conditions.append("(g.lon >= ? OR g.lon <= ?)")
                         params.extend([lon_lo + 360.0, lon_hi])
                     else:
-                        conditions.append("(o.lon >= ? OR o.lon <= ?)")
+                        conditions.append("(g.lon >= ? OR g.lon <= ?)")
                         params.extend([lon_lo, lon_hi - 360.0])
-        conditions.append("haversine_km(o.lat, o.lon, ?, ?) <= ?")
+        conditions.append("haversine_km(g.lat, g.lon, ?, ?) <= ?")
         params.extend([lat0, lon0, radius])
     clause = (
-        "EXISTS (SELECT 1 FROM entry_observations o WHERE "
+        "EXISTS (SELECT 1 FROM entry_gps g WHERE "
         + " AND ".join(conditions)
         + ")"
     )

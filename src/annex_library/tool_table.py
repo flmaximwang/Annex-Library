@@ -103,12 +103,17 @@ TOOLS: tuple[ToolSpec, ...] = (
             "collection enabled by config.json), metadata field filters (fields: object of "
             "key/value pairs for exact case-insensitive NFKC matches, or operator objects "
             "supporting eq, contains, gt, gte, lt and lte, combined with AND) or free text. "
-            "GPS search selects records whose observations fall inside a WGS-84 bounding box "
-            "(bbox: object with lat_min, lat_max, lon_min and lon_max) or within radius_km "
-            "kilometres of near (\"lat,lon\", using exact Haversine distance), and can be "
-            "combined with every other filter. "
+            "Field filters also address scalar sub-fields of nested objects and object arrays "
+            "under dotted keys (for example observations.source, observations.place, "
+            "visits.note, quotes.currency). "
+            "GPS search selects records with WGS-84 coordinates anywhere in their metadata "
+            "(top-level lat/lon, a nested object, or any object array whose items carry "
+            "lat/lon) inside a WGS-84 bounding box (bbox: object with lat_min, lat_max, "
+            "lon_min and lon_max) or within radius_km kilometres of near (\"lat,lon\", using "
+            "exact Haversine distance), and can be combined with every other filter. "
             "Free text matches titles, authors, tags, summary.md body, custom metadata field "
-            "values, observation place names, and stored identifier values such as ISBN. "
+            "values (including dotted sub-field values such as place names), and stored "
+            "identifier values such as ISBN. "
             "ISBN matching is hyphen- and "
             "space-insensitive. Returns works grouped by work_id with the "
             "directly matched entry_id, each version's archive locator (summary.md and "
@@ -160,7 +165,8 @@ TOOLS: tuple[ToolSpec, ...] = (
                 "string",
                 description=(
                     "Free text; matches titles, authors, tags, summary.md body, custom "
-                    "metadata field values, and stored identifiers such as ISBN."
+                    "metadata field values (including dotted sub-field values), and stored "
+                    "identifiers such as ISBN."
                 ),
                 nullable=True,
             ),
@@ -172,20 +178,30 @@ TOOLS: tuple[ToolSpec, ...] = (
                     "Metadata field filters: scalar values match exactly (case-insensitive "
                     "NFKC), or use an operator object with eq, contains, gt, gte, lt, or lte "
                     "(e.g. {\"sku\": {\"contains\": \"70-119\"}} or "
-                    "{\"price\": {\"gte\": 100, \"lte\": 500}}). Combined with AND."
+                    "{\"price\": {\"gte\": 100, \"lte\": 500}}). Dotted keys address scalar "
+                    "sub-fields of nested objects and object arrays (e.g. "
+                    "{\"observations.source\": \"plantnet\"}, "
+                    "{\"visits.note\": {\"contains\": \"campus\"}}). Combined with AND."
                 ),
             ),
             Param(
                 "bbox",
                 "object",
                 nullable=True,
-                description='GPS bounding box object: {"lat_min", "lat_max", "lon_min", "lon_max"} in WGS-84 decimal degrees.',
+                description=(
+                    'GPS bounding box object: {"lat_min", "lat_max", "lon_min", "lon_max"} '
+                    "in WGS-84 decimal degrees; matches coordinates at top-level lat/lon, a "
+                    "nested object, or any object array whose items carry lat/lon."
+                ),
             ),
             Param(
                 "near",
                 "string",
                 nullable=True,
-                description='Center coordinate "lat,lon" in WGS-84 decimal degrees for radius search (requires radius_km).',
+                description=(
+                    'Center coordinate "lat,lon" in WGS-84 decimal degrees for radius search '
+                    "(requires radius_km) over coordinates anywhere in the metadata."
+                ),
             ),
             Param(
                 "radius_km",

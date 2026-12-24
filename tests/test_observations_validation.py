@@ -421,21 +421,33 @@ def test_top_level_lat_lon_errors_are_reported(tmp_path: Path) -> None:
 
 
 def test_top_level_date_is_checked_unless_collection_formats_it(tmp_path: Path) -> None:
-    root = _repo(tmp_path)
-    spec = load_spec(root)
     base = _fields()
     del base["observations"]
-    # A top-level date alongside top-level coordinates is checked unless the collection
-    # formats ``date`` itself.
     located = {**base, "lat": 28.67, "lon": 121.43, "date": "2026-02-30"}
+
+    # When nothing formats ``date``, a top-level date alongside top-level coordinates
+    # falls back to the generic ISO-date check.
+    unformatted = _plants_config()
+    del unformatted["format"]["date"]
+    (tmp_path / "unformatted").mkdir()
+    unformatted_root = _repo(tmp_path / "unformatted", config=unformatted)
+    unformatted_spec = load_spec(unformatted_root)
     problems = validate_metadata(
-        BUNDLE, "Plants", located, spec=spec
+        BUNDLE, "Plants", located, spec=unformatted_spec
     )
     assert [(p["rule"], "date must be" in p["message"]) for p in problems] == [
         ("metadata.date.invalid", True)
     ]
 
-    # When the collection itself formats ``date``, the format rule owns that field.
+    # When the config formats ``date`` (as the Biota presets do), the format rule owns
+    # that field instead.
+    root = _repo(tmp_path)
+    spec = load_spec(root)
+    problems = validate_metadata(
+        BUNDLE, "Plants", located, spec=spec
+    )
+    assert [p["rule"] for p in problems] == ["metadata.format.date"]
+
     config = _plants_config()
     config["collections"]["Plants"]["format"] = {"date": "YYYY-MM-dd"}
     (tmp_path / "plain").mkdir()

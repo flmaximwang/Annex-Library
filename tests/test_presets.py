@@ -1,6 +1,7 @@
 """Presets stay valid, single-collection copies of config.example.json."""
 
 import json
+import shutil
 from pathlib import Path
 
 import pytest
@@ -111,6 +112,7 @@ PRESET_BUNDLES = {
         "Viruses",
         "CellLines",
         "References",
+        "Observations",
     },
     "games": {
         "Titles",
@@ -271,3 +273,295 @@ def test_diary_preset_multilevel_save_check_and_search(tmp_path: Path) -> None:
         assert [att["name"] for att in version["attachments"]] == ["sunset.png"]
     finally:
         manager.stop()
+
+
+def _biota_jpeg_with_exif(
+    marker: str,
+    *,
+    date_time_original: str = "2018:03:14 09:30:00",
+    gps: str = "N28.675619 E121.431817",
+) -> bytes:
+    """Minimal JPEG bytes carrying an EXIF APP1 segment (SOI..APP1..EOI)."""
+    payload = (
+        f"Exif\x00\x00MM\x00*\x00\x00\x00\x08"
+        f"DateTimeOriginal={date_time_original};GPS={gps};marker={marker}"
+    ).encode("ascii")
+    app1 = b"\xff\xe1" + (len(payload) + 2).to_bytes(2, "big") + payload
+    return b"\xff\xd8" + app1 + b"\xff\xdb\x00\x04\x00\x00" + marker.encode("ascii") + b"\xff\xd9"
+
+
+BIOTA_TAIZHOU = (28.675619, 121.431817)
+BIOTA_HANGZHOU = (30.2741, 120.1551)
+BIOTA_TAIZHOU_BBOX = {"lat_min": 28.0, "lat_max": 29.0, "lon_min": 121.0, "lon_max": 122.0}
+BIOTA_HANGZHOU_BBOX = {"lat_min": 30.0, "lat_max": 31.0, "lon_min": 120.0, "lon_max": 121.0}
+
+
+def _merged_biota_config() -> dict:
+    """Merge ``Plants.json`` + ``Observations.json`` into one schema-2 config."""
+    plants = json.loads((PRESETS / "biota" / "Plants.json").read_text(encoding="utf-8"))
+    observations = json.loads(
+        (PRESETS / "biota" / "Observations.json").read_text(encoding="utf-8")
+    )
+    return {
+        "schema": plants["schema"],
+        "format": plants["format"],
+        "collections": {
+            **plants["collections"],
+            **observations["collections"],
+        },
+    }
+
+
+@pytest.mark.skipif(
+    shutil.which("git-annex") is None,
+    reason="git-annex is required for annex staging tests",
+)
+def test_biota_observations_preset_save_search_and_reidentify(tmp_path: Path) -> None:
+    from annex_library.index import Index
+    from annex_library.refresh import IndexManager
+    from annex_library.tools import (
+        annex_lib_check,
+        annex_lib_edit,
+        annex_lib_save,
+        annex_lib_search,
+    )
+    from tests.fixtures import _run, _write, _write_json
+
+    observations_preset = json.loads(
+        (PRESETS / "biota" / "Observations.json").read_text(encoding="utf-8")
+    )
+    merged = _merged_biota_config()
+    # The two presets share one format object and expose the expected collections.
+    assert merged["format"] == observations_preset["format"]
+    assert "date" in merged["format"]
+    config = parse_spec(json.dumps(merged), source="file")
+    obs_col = config.collection("Observations")
+    assert obs_col is not None
+    assert obs_col.bundle_depth == 1
+    assert obs_col.assets_dir == "assets"
+    assert obs_col.kind == "observation"
+    assert obs_col.auto_id is not None
+    assert obs_col.auto_id.template == "{YYYY-MM-DD}-{seq:3}"
+    assert obs_col.auto_id.field == "id"
+    assert obs_col.auto_id.allow_explicit is True
+
+    root = tmp_path / "Biota"
+    root.mkdir()
+    _run(root, "init", "-q", ".")
+    _write(root, ".gitattributes", "* annex.largefiles=nothing\n*.jpeg annex.largefiles=anything\n")
+    _write_json(root, "config.json", merged)
+    _write(root, "README.md", "# Biota fixture\n")
+    _run(root, "annex", "init", "-q")
+    _run(root, "add", ".gitattributes", "config.json", "README.md")
+    _run(root, "commit", "-qm", "init biota config")
+
+    manager = IndexManager(Index(tmp_path / "index.sqlite3", root), watch=False)
+    manager.start()
+    try:
+        # 1. A taxon card in Plants.
+        species = annex_lib_save(
+            manager,
+            metadata={
+                "collection": "Plants",
+                "id": "camellia-japonica",
+                "title": "Camellia japonica",
+                "scientific_name": "Camellia japonica",
+                "common_name": "Japanese camellia",
+                "rank": "species",
+                "captured": "2026-05-01",
+                "stage": "library",
+                "tags": ["Biota/Plants/Camellia"],
+            },
+            request_id="biota-species-save",
+        )
+        assert species["status"] == "committed"
+        assert species["bundle"] == "Plants/camellia-japonica"
+        assert species["entry_id"] == "PL-camellia-japonica"
+
+        # 2. Two run-of-the-mill Observations with auto-allocated {YYYY-MM-DD}-{seq:3} IDs.
+        img1 = tmp_path / "IMG_2018.jpeg"
+        img1_bytes = _biota_jpeg_with_exif("IMG_2018")
+        img1.write_bytes(img1_bytes)
+        obs1 = annex_lib_save(
+            manager,
+            metadata={
+                "collection": "Observations",
+                "title": "Camellia japonica in Taizhou",
+                "captured": "2026-05-01",
+                "stage": "library",
+                "tags": ["Biota/Observations", "Field/Taizhou"],
+                "date": "2018-03-14",
+                "lat": BIOTA_TAIZHOU[0],
+                "lon": BIOTA_TAIZHOU[1],
+                "alt_m": 12.5,
+                "gps_raw": "28°40'32.23\"N 121°25'54.54\"E",
+                "place": "Taizhou, Zhejiang, China",
+                "source": "plantnet",
+                "score": 0.3965,
+                "taxon": "PL-camellia-japonica",
+                "scientific_name": "Camellia japonica",
+                "common_name": "Japanese camellia",
+                "assets": ["assets/IMG_2018.jpeg"],
+            },
+            staged_files=[str(img1)],
+            request_id="biota-obs-save-1",
+        )
+        assert obs1["status"] == "committed"
+        first_id = obs1["bundle"].split("/", 1)[1]
+        assert first_id.endswith("-001"), first_id
+        assert obs1["entry_id"] == f"OBS-{first_id}"
+        assert obs1["bundle"] == f"Observations/{first_id}"
+        # The annexed image is byte-for-byte the staged EXIF JPEG.
+        assert (root / "Observations" / first_id / "assets/IMG_2018.jpeg").read_bytes() == img1_bytes
+
+        img2 = tmp_path / "IMG_2.jpeg"
+        img2_bytes = _biota_jpeg_with_exif(
+            "IMG_2", date_time_original="2018:04:05 10:00:00", gps="N30.274100 E120.155100"
+        )
+        img2.write_bytes(img2_bytes)
+        obs2 = annex_lib_save(
+            manager,
+            metadata={
+                "collection": "Observations",
+                "title": "Camellia japonica in Hangzhou",
+                "captured": "2026-05-01",
+                "stage": "library",
+                "tags": ["Biota/Observations", "Field/Hangzhou"],
+                "date": "2018-04-05",
+                "lat": BIOTA_HANGZHOU[0],
+                "lon": BIOTA_HANGZHOU[1],
+                "alt_m": 8.0,
+                "place": "Hangzhou, Zhejiang, China",
+                "source": "inaturalist",
+                "score": 0.91,
+                "taxon": "PL-camellia-japonica",
+                "scientific_name": "Camellia japonica",
+                "assets": ["assets/IMG_2.jpeg"],
+            },
+            staged_files=[str(img2)],
+            request_id="biota-obs-save-2",
+        )
+        assert obs2["status"] == "committed"
+        second_id = obs2["bundle"].split("/", 1)[1]
+        assert second_id == first_id[:-3] + "002", second_id
+        assert obs2["entry_id"] == f"OBS-{second_id}"
+        assert (root / "Observations" / second_id / "assets/IMG_2.jpeg").read_bytes() == img2_bytes
+
+        # 3. Search Observations by bbox and near+radius_km, combined with taxon/tags.
+        by_bbox = annex_lib_search(manager, collection="Observations", bbox=BIOTA_TAIZHOU_BBOX)
+        assert [w["versions"][0]["entry_id"] for w in by_bbox["works"]] == [obs1["entry_id"]]
+        assert annex_lib_search(
+            manager, collection="Observations", bbox=BIOTA_HANGZHOU_BBOX
+        )["works"][0]["versions"][0]["entry_id"] == obs2["entry_id"]
+
+        by_near = annex_lib_search(
+            manager,
+            collection="Observations",
+            near=f"{BIOTA_TAIZHOU[0]},{BIOTA_TAIZHOU[1]}",
+            radius_km=5.0,
+        )
+        assert [w["versions"][0]["entry_id"] for w in by_near["works"]] == [obs1["entry_id"]]
+
+        by_taxon = annex_lib_search(
+            manager,
+            collection="Observations",
+            bbox=BIOTA_TAIZHOU_BBOX,
+            fields={"taxon": "PL-camellia-japonica"},
+        )
+        assert [w["versions"][0]["entry_id"] for w in by_taxon["works"]] == [obs1["entry_id"]]
+        assert annex_lib_search(
+            manager,
+            collection="Observations",
+            fields={"taxon": "PL-other-species"},
+        )["total_works"] == 0
+
+        by_tag = annex_lib_search(
+            manager,
+            collection="Observations",
+            near=f"{BIOTA_HANGZHOU[0]},{BIOTA_HANGZHOU[1]}",
+            radius_km=1.0,
+            tags=["Field/Hangzhou"],
+        )
+        assert [w["versions"][0]["entry_id"] for w in by_tag["works"]] == [obs2["entry_id"]]
+        assert annex_lib_search(
+            manager, collection="Observations", tags=["Field/Hangzhou"], fields={"taxon": "PL-camellia-japonica"}
+        )["total_works"] == 1
+
+        # 4. An unidentified draft sighting is later identified without moving its image.
+        img3 = tmp_path / "IMG_3.jpeg"
+        img3_bytes = _biota_jpeg_with_exif("IMG_3", gps="N28.676000 E121.451000")
+        img3.write_bytes(img3_bytes)
+        draft = annex_lib_save(
+            manager,
+            metadata={
+                "collection": "Observations",
+                "title": "Unidentified roadside tree",
+                "captured": "2026-05-01",
+                "stage": "draft",
+                "tags": ["Biota/Observations", "Field/Unknown"],
+                "date": "2026-05-02",
+                "lat": 28.676,
+                "lon": 121.451,
+                "place": "Taizhou, Zhejiang, China",
+                "assets": ["assets/IMG_3.jpeg"],
+                "notes": "needs id",
+            },
+            staged_files=[str(img3)],
+            request_id="biota-obs-draft",
+        )
+        assert draft["status"] == "committed"
+        draft_bundle = draft["bundle"]
+        draft_asset = root / draft_bundle / "assets/IMG_3.jpeg"
+        assert draft_asset.read_bytes() == img3_bytes
+        # The unidentified draft is reachable by GPS, but not yet by taxon.
+        near_draft = annex_lib_search(
+            manager,
+            collection="Observations",
+            near=f"{28.676},{121.451}",
+            radius_km=0.1,
+        )
+        assert [w["versions"][0]["entry_id"] for w in near_draft["works"]] == [draft["entry_id"]]
+        assert annex_lib_search(
+            manager, collection="Observations", fields={"taxon": "PL-camellia-japonica"}
+        )["total_works"] == 2
+
+        version = annex_lib_search(
+            manager, collection="Observations", title="Unidentified roadside tree"
+        )["works"][0]["versions"][0]
+        revision = version["revision"]
+        edited = annex_lib_edit(
+            manager,
+            path=draft_bundle,
+            revision=revision,
+            field_updates={
+                "taxon": "PL-camellia-japonica",
+                "scientific_name": "Camellia japonica",
+                "common_name": "Japanese camellia",
+                "stage": "library",
+            },
+            request_id="biota-obs-identify",
+        )
+        assert edited["status"] == "committed"
+        assert (root / draft_bundle / "assets/IMG_3.jpeg").read_bytes() == img3_bytes
+        # The identification is indexed and the photo stays put.
+        identified = annex_lib_search(
+            manager, collection="Observations", fields={"taxon": "PL-camellia-japonica"}
+        )
+        assert identified["total_works"] == 3
+        assert any(
+            w["versions"][0]["entry_id"] == draft["entry_id"] for w in identified["works"]
+        )
+        stored = json.loads(
+            (root / draft_bundle / "metadata.json").read_text(encoding="utf-8")
+        )
+        assert stored["taxon"] == "PL-camellia-japonica"
+        assert stored["scientific_name"] == "Camellia japonica"
+        assert stored["stage"] == "library"
+        assert stored["assets"] == ["assets/IMG_3.jpeg"]
+
+        # 5. The whole checkout validates cleanly.
+        checked = annex_lib_check(manager)
+        assert checked["ok"] is True, checked["diagnostics"]
+    finally:
+        manager.stop()
+

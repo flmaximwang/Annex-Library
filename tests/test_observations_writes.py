@@ -1,10 +1,12 @@
-"""``observations`` append and ``staged_files`` support in save/edit (annex-library-1mh.3).
+"""Generic ``$append`` array patching and ``staged_files`` support in save/edit.
 
 These tests exercise a real git + git-annex Biota fixture built from
 ``presets/biota/Plants.json``: saving a species with EXIF-bearing JPEG
-attachments, appending observations with ``{"observations": {"$append": ...}}``
-alongside new staged images, GPS search (``bbox`` and ``near`` + ``radius_km``),
-validation rejection, idempotent replay, CLI flags and an end-to-end rebuild.
+attachments, appending to any top-level array field with
+``{"<field>": {"$append": ...}}`` (including ``observations``, ``visits``,
+``quotes``, ``tags`` and scalar arrays) alongside new staged images, GPS search
+(``bbox`` and ``near`` + ``radius_km``), validation rejection, idempotent
+replay, CLI flags and an end-to-end rebuild.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from tests.fixtures import _run, _write, _write_json
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PLANTS_PRESET = REPO_ROOT / "presets" / "biota" / "Plants.json"
+WRITES_SOURCE = REPO_ROOT / "src" / "annex_library" / "writes.py"
 
 pytestmark = pytest.mark.skipif(
     shutil.which("git-annex") is None, reason="git-annex is required for annex staging tests"
@@ -451,20 +454,14 @@ def test_save_and_edit_reject_invalid_observations_without_changes(
 @pytest.mark.parametrize(
     "field_updates",
     [
-        {"observations": {"$append": 123}},
-        {"observations": {"$append": "2026-05-01"}},
         {"observations": {"$append": None}},
         {"observations": {"$append": _observation(), "extra": 1}},
-        {"observations": {"lat": 1, "lon": 2}},
-        {"observations": "2026-05-01"},
+        {"visits": {"$append": {"place": "Taizhou"}, "note": "x"}},
     ],
     ids=[
-        "append-number",
-        "append-string",
         "append-null",
         "append-extra-key",
-        "wrapper-not-append",
-        "observations-scalar",
+        "append-extra-key-any-field",
     ],
 )
 def test_edit_rejects_invalid_append_payloads_without_changes(
@@ -503,7 +500,7 @@ def test_edit_append_invalid_observation_object_is_validation_failed(writer: Ind
         )
     assert caught.value.code == "validation_failed"
     diagnostics = caught.value.detail["diagnostics"]
-    assert any(d["rule"] == "metadata.observations.invalid" for d in diagnostics)
+    assert any(d["rule"] == "metadata.gps.invalid" for d in diagnostics)
     assert _head(root) == before_head
     assert _status(root) == status_before
 
@@ -535,10 +532,41 @@ def test_edit_append_when_existing_observations_is_not_a_list_fails(writer: Inde
     assert json.loads((root / META_PATH).read_text(encoding="utf-8"))["observations"] == {"broken": True}
 
 
+@pytest.mark.parametrize("existing", ["not-a-list", {"broken": True}, 7])
+def test_edit_append_when_existing_field_is_not_a_list_fails(
+    writer: IndexManager, existing: object
+) -> None:
+    """Appending onto a non-list value fails for any field, not just observations."""
+    root = writer.index.library_root
+    annex_lib_save(writer, metadata=_fields(), request_id="ok-save")
+    data = json.loads((root / META_PATH).read_text(encoding="utf-8"))
+    data["visits"] = existing
+    _write_json(root, META_PATH, data)
+    _run(root, "add", META_PATH)
+    _run(root, "commit", "-qm", "fixture: non-list visits")
+    writer.refresh_now()
+
+    before_head = _head(root)
+    status_before = _status(root)
+    with pytest.raises(ToolError) as caught:
+        annex_lib_edit(
+            writer,
+            path=BUNDLE,
+            revision=_version(writer)["revision"],
+            field_updates={"visits": {"$append": {"place": "Taizhou"}}},
+            request_id="append-onto-non-list-field",
+        )
+    assert caught.value.code == "validation_failed"
+    assert "Existing visits must be a JSON list before appending" in str(caught.value)
+    assert _head(root) == before_head
+    assert _status(root) == status_before
+    assert json.loads((root / META_PATH).read_text(encoding="utf-8"))["visits"] == existing
+
+
 def test_edit_observations_enforces_validation_even_with_pre_existing_error(
     writer: IndexManager,
 ) -> None:
-    """Multi-segment rule ``metadata.observations.invalid`` still applies on edit.
+    """Pre-existing generic GPS errors are re-checked when the field is edited.
 
     A record with a pre-existing matching validation error must not silently
     accept a new ``observations`` value that is also invalid.
@@ -564,7 +592,8 @@ def test_edit_observations_enforces_validation_even_with_pre_existing_error(
     assert caught.value.code == "validation_failed"
     diagnostics = caught.value.detail["diagnostics"]
     assert any(
-        d["rule"] == "metadata.observations.invalid" and "lon" in d["message"]
+        d["rule"] == "metadata.gps.invalid"
+        and "observations[0].lon" in d["message"]
         for d in diagnostics
     )
     assert _head(root) == before_head
@@ -605,6 +634,306 @@ def test_edit_without_staged_files_replays_legacy_request_id(writer: IndexManage
             request_id="legacy-edit",
         )
     assert caught.value.code == "conflict"
+
+
+# --------------------------------------------------------------------------- #
+# Generic $append on arbitrary top-level array fields
+# --------------------------------------------------------------------------- #
+
+
+def test_writes_module_has_no_observations_hardcoding() -> None:
+    source = WRITES_SOURCE.read_text(encoding="utf-8")
+    assert "observations" not in source
+
+
+def test_edit_append_generic_object_array_visits_with_gps_and_staged_file(
+    writer: IndexManager, tmp_path: Path
+) -> None:
+    """An arbitrary object array (``visits``) accepts one item or a list, with GPS search."""
+    root = writer.index.library_root
+    img1 = tmp_path / "visit_zhangjiajie.jpeg"
+    img1.write_bytes(_jpeg_with_exif("visit_1"))
+    visit1 = {
+        "date": "2022-06-01",
+        "lat": TAIZHOU[0],
+        "lon": TAIZHOU[1],
+        "alt_m": 10.0,
+        "place": "Taizhou, Zhejiang, China",
+        "note": "first visit",
+    }
+    visit2 = {
+        "date": "2023-07-02",
+        "lat": HANGZHOU[0],
+        "lon": HANGZHOU[1],
+        "place": "Hangzhou, Zhejiang, China",
+    }
+    # Save without any visits array, then append a single object.
+    metadata = _fields()
+    del metadata["observations"]
+    annex_lib_save(writer, metadata=metadata, request_id="generic-save")
+
+    appended = annex_lib_edit(
+        writer,
+        path=BUNDLE,
+        revision=_version(writer)["revision"],
+        field_updates={"visits": {"$append": visit1}},
+        staged_files=[str(img1)],
+        request_id="generic-append-single",
+    )
+    assert appended["status"] == "committed"
+    stored = json.loads((root / META_PATH).read_text(encoding="utf-8"))
+    assert stored["visits"] == [visit1]
+    assert any(a["path"] == f"{BUNDLE}/assets/visit_zhangjiajie.jpeg" for a in _version(writer)["attachments"])
+
+    # Appending a list extends the object array in order.
+    extended = annex_lib_edit(
+        writer,
+        path=BUNDLE,
+        revision=_version(writer)["revision"],
+        field_updates={"visits": {"$append": [visit2]}},
+        request_id="generic-append-list",
+    )
+    assert extended["status"] == "committed"
+    stored = json.loads((root / META_PATH).read_text(encoding="utf-8"))
+    assert [v["date"] for v in stored["visits"]] == ["2022-06-01", "2023-07-02"]
+
+    # GPS search finds the species at both coordinates and via near+radius_km.
+    for bbox in (TAIZHOU_BBOX, HANGZHOU_BBOX):
+        found = annex_lib_search(writer, bbox=bbox)
+        assert found["total_works"] == 1
+        assert found["works"][0]["versions"][0]["entry_id"] == ENTRY_ID
+    for near in (TAIZHOU, HANGZHOU):
+        found = annex_lib_search(writer, near=f"{near[0]},{near[1]}", radius_km=5.0)
+        assert found["total_works"] == 1
+    assert annex_lib_search(writer, bbox=ELSEWHERE_BBOX)["total_works"] == 0
+
+    # Dotted sub-field filters address the generic object array's scalar fields.
+    by_place = annex_lib_search(writer, fields={"visits.place": "Hangzhou, Zhejiang, China"})
+    assert by_place["total_works"] == 1
+    assert by_place["works"][0]["versions"][0]["entry_id"] == ENTRY_ID
+    by_note = annex_lib_search(writer, fields={"visits.note": "first visit"})
+    assert by_note["total_works"] == 1
+    assert annex_lib_search(writer, fields={"visits.place": "Nowhere"})["total_works"] == 0
+
+
+def test_edit_append_generic_quotes_array_validates_quotes(writer: IndexManager) -> None:
+    root = writer.index.library_root
+    metadata = _fields()
+    del metadata["observations"]
+    annex_lib_save(writer, metadata=metadata, request_id="quotes-save")
+
+    valid_quote = {
+        "currency": "CNY",
+        "unit_price": 1200.0,
+        "spec": "100x50 mm aluminum plate",
+        "tax_included": True,
+        "quoted_date": "2026-01-15",
+        "source": "Shenzhen print shop",
+        "valid_until": "2099-01-01",
+    }
+    appended = annex_lib_edit(
+        writer,
+        path=BUNDLE,
+        revision=_version(writer)["revision"],
+        field_updates={"quotes": {"$append": valid_quote}},
+        request_id="quotes-append-valid",
+    )
+    assert appended["status"] == "committed"
+    stored = json.loads((root / META_PATH).read_text(encoding="utf-8"))
+    assert stored["quotes"] == [valid_quote]
+
+    before_head = _head(root)
+    status_before = _status(root)
+    invalid_quote = {**valid_quote, "currency": "rmb"}
+    with pytest.raises(ToolError) as caught:
+        annex_lib_edit(
+            writer,
+            path=BUNDLE,
+            revision=_version(writer)["revision"],
+            field_updates={"quotes": {"$append": invalid_quote}},
+            request_id="quotes-append-invalid",
+        )
+    assert caught.value.code == "validation_failed"
+    diagnostics = caught.value.detail["diagnostics"]
+    assert any(
+        d["rule"] == "metadata.quotes.invalid" and "quotes[1].currency" in d["message"]
+        for d in diagnostics
+    )
+    assert _head(root) == before_head
+    assert _status(root) == status_before
+    assert json.loads((root / META_PATH).read_text(encoding="utf-8"))["quotes"] == [valid_quote]
+
+
+def test_edit_append_tags_cleans_and_deduplicates(writer: IndexManager) -> None:
+    root = writer.index.library_root
+    metadata = _fields()
+    del metadata["observations"]
+    annex_lib_save(writer, metadata=metadata, request_id="tags-save")
+
+    # Whitespace inside a segment is invalid tag syntax; leading/trailing segments
+    # around "/" are cleaned, and duplicates collapse.
+    edited = annex_lib_edit(
+        writer,
+        path=BUNDLE,
+        revision=_version(writer)["revision"],
+        field_updates={"tags": {"$append": " Biota / Field "}},
+        request_id="tags-append-clean",
+    )
+    assert edited["status"] == "committed"
+    stored = json.loads((root / META_PATH).read_text(encoding="utf-8"))
+    assert stored["tags"] == ["Biota/Plants/Ginkgo", "Biota/Field"]
+
+    # Appending an already-present tag (in any casing/whitespace) is deduplicated.
+    deduped = annex_lib_edit(
+        writer,
+        path=BUNDLE,
+        revision=_version(writer)["revision"],
+        field_updates={"tags": {"$append": ["biota/field", "Biota/Plants/Ginkgo"]}},
+        request_id="tags-append-dedupe",
+    )
+    assert deduped["status"] in {"committed", "unchanged"}
+    stored = json.loads((root / META_PATH).read_text(encoding="utf-8"))
+    assert stored["tags"] == ["Biota/Plants/Ginkgo", "Biota/Field"]
+
+
+def test_edit_append_scalar_array_scores_and_keywords(writer: IndexManager) -> None:
+    root = writer.index.library_root
+    metadata = _fields()
+    del metadata["observations"]
+    annex_lib_save(writer, metadata=metadata, request_id="scalars-save")
+
+    edited = annex_lib_edit(
+        writer,
+        path=BUNDLE,
+        revision=_version(writer)["revision"],
+        field_updates={
+            "scores": {"$append": 42},
+            "keywords": {"$append": "alpha"},
+        },
+        request_id="scalars-append",
+    )
+    assert edited["status"] == "committed"
+    stored = json.loads((root / META_PATH).read_text(encoding="utf-8"))
+    assert stored["scores"] == [42]
+    assert stored["keywords"] == ["alpha"]
+
+    # Appending a list of scalars extends each array.
+    extended = annex_lib_edit(
+        writer,
+        path=BUNDLE,
+        revision=_version(writer)["revision"],
+        field_updates={
+            "scores": {"$append": [1, 2]},
+            "keywords": {"$append": ["beta", "gamma"]},
+        },
+        request_id="scalars-append-list",
+    )
+    assert extended["status"] == "committed"
+    stored = json.loads((root / META_PATH).read_text(encoding="utf-8"))
+    assert stored["scores"] == [42, 1, 2]
+    assert stored["keywords"] == ["alpha", "beta", "gamma"]
+    assert annex_lib_search(writer, fields={"keywords": "gamma"})["total_works"] == 1
+
+
+def test_edit_top_level_and_nested_location_gps_validate_and_index(
+    writer: IndexManager,
+) -> None:
+    root = writer.index.library_root
+    metadata = _fields()
+    del metadata["observations"]
+    annex_lib_save(writer, metadata=metadata, request_id="gps-save")
+
+    # Top-level lat/lon fields validate and populate entry_gps.
+    top_edit = annex_lib_edit(
+        writer,
+        path=BUNDLE,
+        revision=_version(writer)["revision"],
+        field_updates={"lat": TAIZHOU[0], "lon": TAIZHOU[1]},
+        request_id="gps-top-valid",
+    )
+    assert top_edit["status"] == "committed"
+    assert annex_lib_search(writer, bbox=TAIZHOU_BBOX)["total_works"] == 1
+
+    # Nested location object validates and updates entry_gps in place.
+    nested_edit = annex_lib_edit(
+        writer,
+        path=BUNDLE,
+        revision=_version(writer)["revision"],
+        field_updates={"location": {"lat": HANGZHOU[0], "lon": HANGZHOU[1], "date": "2026-05-01"}},
+        request_id="gps-nested-valid",
+    )
+    assert nested_edit["status"] == "committed"
+    assert annex_lib_search(writer, bbox=HANGZHOU_BBOX)["total_works"] == 1
+    assert annex_lib_search(writer, near=f"{HANGZHOU[0]},{HANGZHOU[1]}", radius_km=5.0)["total_works"] == 1
+
+    # Invalid nested GPS is rejected and does not touch Git HEAD or working tree.
+    before_head = _head(root)
+    status_before = _status(root)
+    with pytest.raises(ToolError) as caught:
+        annex_lib_edit(
+            writer,
+            path=BUNDLE,
+            revision=_version(writer)["revision"],
+            field_updates={"location": {"lat": 91.0, "lon": HANGZHOU[1]}},
+            request_id="gps-nested-invalid",
+        )
+    assert caught.value.code == "validation_failed"
+    diagnostics = caught.value.detail["diagnostics"]
+    assert any(
+        d["rule"] == "metadata.gps.invalid" and "location.lat" in d["message"]
+        for d in diagnostics
+    )
+    assert _head(root) == before_head
+    assert _status(root) == status_before
+
+    # Invalid top-level lat/lon is likewise rejected.
+    with pytest.raises(ToolError) as caught:
+        annex_lib_edit(
+            writer,
+            path=BUNDLE,
+            revision=_version(writer)["revision"],
+            field_updates={"lat": 28.0, "lon": 200.0},
+            request_id="gps-top-invalid",
+        )
+    assert caught.value.code == "validation_failed"
+    diagnostics = caught.value.detail["diagnostics"]
+    assert any(d["rule"] == "metadata.gps.invalid" and "lon" in d["message"] for d in diagnostics)
+    assert _head(root) == before_head
+
+
+@pytest.mark.parametrize(
+    ("field_name", "bad_item", "rule"),
+    [
+        ("observations", {"lat": 91.0, "lon": TAIZHOU[1]}, "metadata.gps.invalid"),
+        ("visits", {"date": "2026-02-30", "lat": TAIZHOU[0], "lon": TAIZHOU[1]}, "metadata.date.invalid"),
+        ("locations", {"lat": TAIZHOU[0], "lon": 181.0}, "metadata.gps.invalid"),
+        ("sightings", {"date": "2026/05/01", "place": "Taizhou"}, "metadata.date.invalid"),
+    ],
+    ids=["observations-gps", "visits-date", "locations-lon", "sightings-date"],
+)
+def test_edit_append_invalid_gps_or_date_in_any_array_field_is_rejected(
+    writer: IndexManager, field_name: str, bad_item: dict, rule: str
+) -> None:
+    root = writer.index.library_root
+    annex_lib_save(writer, metadata=_fields(), request_id="ok-save")
+    before_head = _head(root)
+    status_before = _status(root)
+    with pytest.raises(ToolError) as caught:
+        annex_lib_edit(
+            writer,
+            path=BUNDLE,
+            revision=_version(writer)["revision"],
+            field_updates={field_name: {"$append": bad_item}},
+            request_id=f"bad-{field_name}",
+        )
+    assert caught.value.code == "validation_failed"
+    diagnostics = caught.value.detail["diagnostics"]
+    assert any(d["rule"] == rule for d in diagnostics)
+    assert _head(root) == before_head
+    assert _status(root) == status_before
+    stored = json.loads((root / META_PATH).read_text(encoding="utf-8"))
+    assert field_name not in stored or field_name == "observations"
+    assert stored.get("observations") == [_observation()]
 
 
 # --------------------------------------------------------------------------- #

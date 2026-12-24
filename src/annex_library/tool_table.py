@@ -420,10 +420,10 @@ TOOLS: tuple[ToolSpec, ...] = (
         title="Patch one catalog record",
         description=(
             "Patch metadata.json of one catalog record by path or short entry_id using a "
-            "search result's revision. Append observations with field_updates "
-            "{\"observations\": {\"$append\": <observation object or list>}} (or replace the "
-            "list wholesale), and optionally add staged files (for example JPEG observations) "
-            "to the bundle's assets directory in the same atomic commit."
+            "search result's revision. Append to any array field with field_updates "
+            "{\"<field>\": {\"$append\": <item or list>}} (or replace the list wholesale), "
+            "and optionally add staged files to the bundle's assets directory in the same "
+            "atomic commit."
         ),
         schema_name="edit_tool",
         params=(
@@ -434,8 +434,8 @@ TOOLS: tuple[ToolSpec, ...] = (
                 "object",
                 required=True,
                 description=(
-                    "Field updates as a JSON object; use {\"observations\": {\"$append\": "
-                    "<object or list>}} to append observations."
+                    "Field updates as a JSON object; use {\"<field>\": {\"$append\": "
+                    "<item or list>}} to append to any array field."
                 ),
             ),
             Param(

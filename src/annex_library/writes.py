@@ -1068,31 +1068,37 @@ def edit_record(
 def _apply_edit_updates(
     updated: dict, fields: dict, field_updates: dict, *, meta_path: str
 ) -> None:
-    """Apply edit-time transforms (``observations`` append, tag cleaning) to ``updated``."""
-    observations = field_updates.get("observations")
-    if isinstance(observations, dict) and set(observations.keys()) == {"$append"}:
-        current = fields.get("observations")
-        if current is None:
-            base: list = []
-        elif isinstance(current, list):
-            base = list(current)
-        else:
-            raise WriteError(
-                "validation_failed",
-                "Existing observations must be a JSON list before appending",
-                path=meta_path,
-            )
-        to_append = observations["$append"]
-        if isinstance(to_append, dict):
-            updated["observations"] = [*base, to_append]
-        elif isinstance(to_append, list):
-            updated["observations"] = [*base, *to_append]
-        else:
-            raise WriteError(
-                "validation_failed",
-                "observations.$append must be an observation object or a list of observation objects",
-                path=meta_path,
-            )
+    """Apply edit-time transforms (generic ``$append`` array patching, tag cleaning) to ``updated``."""
+    for key, patch in field_updates.items():
+        if isinstance(patch, dict) and "$append" in patch:
+            if set(patch.keys()) != {"$append"}:
+                raise WriteError(
+                    "validation_failed",
+                    f"{key}.$append cannot be combined with other keys",
+                    path=meta_path,
+                )
+            current = fields.get(key)
+            if current is None:
+                base: list = []
+            elif isinstance(current, list):
+                base = list(current)
+            else:
+                raise WriteError(
+                    "validation_failed",
+                    f"Existing {key} must be a JSON list before appending",
+                    path=meta_path,
+                )
+            to_append = patch["$append"]
+            if to_append is None:
+                raise WriteError(
+                    "validation_failed",
+                    f"{key}.$append must not be null",
+                    path=meta_path,
+                )
+            if isinstance(to_append, list):
+                updated[key] = [*base, *to_append]
+            else:
+                updated[key] = [*base, to_append]
     if (
         "tags" in field_updates
         and isinstance(updated.get("tags"), list)
@@ -1151,7 +1157,11 @@ def _prepare_edit(
         if problem.get("severity") == "error"
         and (
             problem not in existing
-            or any(part in field_updates for part in problem["rule"].split(".")[1:])
+            or any(
+                key in problem["rule"].split(".")[1:]
+                or problem["message"].startswith((f"{key}[", f"{key}.", f"{key} "))
+                for key in field_updates
+            )
         )
     ]
     if problems:

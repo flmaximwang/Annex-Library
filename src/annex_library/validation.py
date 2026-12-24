@@ -42,9 +42,6 @@ BOOK_OPTIONAL_STRINGS = {
 
 _LIST_FIELDS = frozenset({"tags", "authors"})
 _OBJECT_FIELDS = frozenset({"sources"})
-_ARRAY_OBJECT_FIELDS = frozenset({"quotes", "observations"})
-_OBSERVATION_STRINGS = ("gps_raw", "asset", "source", "place")
-_OBSERVATION_NUMBERS = ("alt_m", "score")
 _ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _QUOTE_REQUIRED_FIELDS = (
@@ -231,72 +228,85 @@ def _is_finite_number(value: object) -> bool:
     )
 
 
-def _validate_observations(fields: dict, report) -> None:
-    """Validate the optional standard ``observations`` array."""
-    if "observations" not in fields:
-        return
-    observations = fields["observations"]
-    if not isinstance(observations, list):
+def _validate_gps_object(obj: dict, prefix: str, report, *, check_date: bool) -> None:
+    """Validate WGS-84 ``lat``/``lon`` (plus ``alt_m`` and optional ``date``) on one object."""
+
+    def label(field: str) -> str:
+        return f"{prefix}.{field}" if prefix else field
+
+    has_lat = "lat" in obj and obj["lat"] is not None
+    has_lon = "lon" in obj and obj["lon"] is not None
+    if has_lat != has_lon:
         report(
-            "metadata.observations.invalid",
-            "observations must be a JSON list of observation objects",
-            f"Write observations as a JSON array of observation objects in {METADATA_NAME}.",
+            "metadata.gps.invalid",
+            f"{label('lat')} and {label('lon')} must both be provided together",
+            f"Provide both lat and lon (or neither) on {prefix or 'metadata'} in {METADATA_NAME}.",
         )
-        return
-
-    for index, obs in enumerate(observations):
-        if not isinstance(obs, dict):
+    if has_lat:
+        lat = obj["lat"]
+        if not _is_finite_number(lat) or not -90 <= lat <= 90:
             report(
-                "metadata.observations.invalid",
-                f"observations[{index}] must be a JSON object",
-                f"Store observations[{index}] as an observation object in {METADATA_NAME}.",
+                "metadata.gps.invalid",
+                f"{label('lat')} must be a finite number in [-90, 90]; got {lat!r}",
+                f"Set {label('lat')} to a finite number between -90 and 90 in {METADATA_NAME}.",
             )
+    if has_lon:
+        lon = obj["lon"]
+        if not _is_finite_number(lon) or not -180 <= lon <= 180:
+            report(
+                "metadata.gps.invalid",
+                f"{label('lon')} must be a finite number in [-180, 180]; got {lon!r}",
+                f"Set {label('lon')} to a finite number between -180 and 180 in {METADATA_NAME}.",
+            )
+    if (
+        (has_lat or has_lon)
+        and "alt_m" in obj
+        and obj["alt_m"] is not None
+        and not _is_finite_number(obj["alt_m"])
+    ):
+        report(
+            "metadata.gps.invalid",
+            f"{label('alt_m')} must be a finite number; got {obj['alt_m']!r}",
+            f"Set {label('alt_m')} to a finite number in {METADATA_NAME}.",
+        )
+    if check_date and "date" in obj and obj["date"] is not None:
+        if parse_strict_iso_date(obj["date"]) is None:
+            report(
+                "metadata.date.invalid",
+                f"{label('date')} must be a valid YYYY-MM-DD ISO date; got {obj['date']!r}",
+                f"Set {label('date')} to a valid YYYY-MM-DD ISO date in {METADATA_NAME}.",
+            )
+
+
+def _validate_gps(fields: dict, col_spec, report) -> None:
+    """Validate GPS coordinates and ISO dates generically at any nesting depth."""
+    top_level_date = "date" not in col_spec.formats
+    if "lat" in fields or "lon" in fields:
+        _validate_gps_object(fields, "", report, check_date=top_level_date)
+
+    for key, value in sorted(fields.items()):
+        if key == "sources":
             continue
-
-        def invalid_observation(field: str, expected: str) -> None:
-            if field in obs:
-                detail = f"; got {obs[field]!r}"
-            else:
-                detail = " (missing)"
-            report(
-                "metadata.observations.invalid",
-                f"observations[{index}].{field} must be {expected}{detail}",
-                f"Set observations[{index}].{field} to {expected} in {METADATA_NAME}.",
-            )
-
-        if "date" in obs and obs["date"] is not None:
-            if parse_strict_iso_date(obs["date"]) is None:
-                invalid_observation("date", "a valid YYYY-MM-DD ISO date")
-
-        has_lat = "lat" in obs and obs["lat"] is not None
-        has_lon = "lon" in obs and obs["lon"] is not None
-        if has_lat != has_lon:
-            report(
-                "metadata.observations.invalid",
-                (
-                    f"observations[{index}].lat and observations[{index}].lon must both "
-                    "be provided together"
-                ),
-                f"Provide both lat and lon (or neither) on observations[{index}] in {METADATA_NAME}.",
-            )
-        if has_lat:
-            lat = obs["lat"]
-            if not _is_finite_number(lat) or not -90 <= lat <= 90:
-                invalid_observation("lat", "a finite number in [-90, 90]")
-        if has_lon:
-            lon = obs["lon"]
-            if not _is_finite_number(lon) or not -180 <= lon <= 180:
-                invalid_observation("lon", "a finite number in [-180, 180]")
-
-        for key in _OBSERVATION_NUMBERS:
-            if key in obs and obs[key] is not None:
-                if not _is_finite_number(obs[key]):
-                    invalid_observation(key, "a finite number")
-
-        for key in _OBSERVATION_STRINGS:
-            if key in obs and obs[key] is not None:
-                if not isinstance(obs[key], str):
-                    invalid_observation(key, "a string")
+        if isinstance(value, dict):
+            if "lat" in value or "lon" in value:
+                _validate_gps_object(value, key, report, check_date=True)
+        elif isinstance(value, list):
+            for index, item in enumerate(value):
+                if not isinstance(item, dict):
+                    continue
+                item_prefix = f"{key}[{index}]"
+                if "lat" in item or "lon" in item:
+                    _validate_gps_object(item, item_prefix, report, check_date=True)
+                elif "date" in item and item["date"] is not None:
+                    if parse_strict_iso_date(item["date"]) is None:
+                        report(
+                            "metadata.date.invalid",
+                            (
+                                f"{item_prefix}.date must be a valid YYYY-MM-DD ISO date; "
+                                f"got {item['date']!r}"
+                            ),
+                            f"Set {item_prefix}.date to a valid YYYY-MM-DD ISO date in {METADATA_NAME}.",
+                        )
 
 
 def validate_metadata(
@@ -341,13 +351,9 @@ def validate_metadata(
             f"Set {key} in {METADATA_NAME}.",
         )
 
-    scalar_keys = (
-        _SCALAR_FIELDS
-        | set(col_spec.formats)
-        | (required - _LIST_FIELDS - _OBJECT_FIELDS - _ARRAY_OBJECT_FIELDS)
-    ) & fields.keys()
+    scalar_keys = (_SCALAR_FIELDS | set(col_spec.formats)) & fields.keys()
     for key in sorted(scalar_keys):
-        if key in _LIST_FIELDS or key in _OBJECT_FIELDS or key in _ARRAY_OBJECT_FIELDS:
+        if key in _LIST_FIELDS or key in _OBJECT_FIELDS:
             continue
         value = fields[key]
         if optional_url and key == "url" and value == "":
@@ -357,6 +363,16 @@ def validate_metadata(
                 f"metadata.type.{key}",
                 f"{key} must be a nonempty string",
                 f"Specify {key} as a JSON string in {METADATA_NAME}.",
+            )
+
+    custom_required = required - _SCALAR_FIELDS - set(col_spec.formats) - _LIST_FIELDS - _OBJECT_FIELDS
+    for key in sorted(custom_required & fields.keys()):
+        value = fields[key]
+        if value is None or (isinstance(value, str) and not value.strip()):
+            report(
+                f"metadata.type.{key}",
+                f"{key} must be a nonempty value",
+                f"Set {key} to a nonempty JSON value in {METADATA_NAME}.",
             )
 
     for key in ("tags", "authors"):
@@ -426,7 +442,7 @@ def validate_metadata(
             )
 
     _validate_quotes(fields, report, effective_date)
-    _validate_observations(fields, report)
+    _validate_gps(fields, col_spec, report)
 
     problems.extend(
         get_classification(col_spec.classification).validate_entry(

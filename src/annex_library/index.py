@@ -15,6 +15,10 @@ Schema notes
 * ``entry_fields`` holds one normalised row per top-level metadata scalar (or
   list element) so ``fields`` filters are an indexed ``EXISTS`` per key/value
   pair; matching is NFKC/case-insensitive but keeps punctuation intact.
+* ``entry_observations`` holds one row per item of the ``observations`` list
+  of a record, with parsed WGS-84 coordinates so GPS ``bbox`` / ``near`` +
+  ``radius_km`` search is an indexed ``EXISTS`` plus an exact Haversine
+  predicate; ``place_norm`` also feeds free-text ``place`` matching.
 * ``attachments`` keeps the full tracked file list per bundle, which is why
   tracked attachments with an annex *placeholder* can still be reported.
 * Search uses deterministic SQL predicates (exact DOI, term AND, inclusive date
@@ -50,7 +54,7 @@ from ._locking import exclusive_file_lock
 from .normalize import clean_tag, normalize_doi, normalize_tag, normalize_text, validate_tag_syntax
 from .spec import load_spec
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -111,6 +115,25 @@ CREATE INDEX IF NOT EXISTS entry_fields_kv ON entry_fields(field_key, value_norm
 CREATE INDEX IF NOT EXISTS entry_fields_key_num ON entry_fields(field_key, value_num);
 CREATE INDEX IF NOT EXISTS entry_fields_entry ON entry_fields(entry_id);
 
+CREATE TABLE IF NOT EXISTS entry_observations (
+    id INTEGER PRIMARY KEY,
+    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    position INTEGER NOT NULL,
+    obs_date TEXT,
+    lat REAL,
+    lon REAL,
+    alt_m REAL,
+    gps_raw TEXT,
+    asset TEXT,
+    source TEXT,
+    score REAL,
+    place TEXT,
+    place_norm TEXT
+);
+CREATE INDEX IF NOT EXISTS entry_observations_lat_lon ON entry_observations(lat, lon);
+CREATE INDEX IF NOT EXISTS entry_observations_entry ON entry_observations(entry_id);
+CREATE INDEX IF NOT EXISTS entry_observations_date ON entry_observations(obs_date);
+
 CREATE TABLE IF NOT EXISTS attachments (
     id INTEGER PRIMARY KEY,
     entry_pk INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
@@ -152,6 +175,27 @@ def _schema_statements() -> list[str]:
 def _is_corrupt(exc: sqlite3.DatabaseError) -> bool:
     message = str(exc).lower()
     return "malformed" in message or "not a database" in message
+
+
+EARTH_RADIUS_KM = 6371.0088
+
+
+def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in kilometres between two WGS-84 points.
+
+    Registered as a deterministic SQLite function so GPS radius predicates and
+    nearest-first ordering are exact while the bounding-box ``EXISTS`` prefilter
+    stays indexable.
+    """
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlam = math.radians(lon2 - lon1)
+    a = (
+        math.sin(dphi / 2.0) ** 2
+        + math.cos(phi1) * math.cos(phi2) * math.sin(dlam / 2.0) ** 2
+    )
+    return 2.0 * EARTH_RADIUS_KM * math.asin(min(1.0, math.sqrt(max(0.0, a))))
 
 
 def snapshot_digest(signatures: dict[str, tuple], revision: str) -> str:
@@ -233,6 +277,7 @@ class Index:
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA foreign_keys=ON")
                 conn.execute("PRAGMA busy_timeout=30000")
+                conn.create_function("haversine_km", 4, haversine_km, deterministic=True)
                 self._conn = conn
             return self._conn
 
@@ -368,7 +413,15 @@ class Index:
             conn.execute("PRAGMA foreign_keys=OFF")
             conn.execute("PRAGMA busy_timeout=30000")
             conn.execute("BEGIN IMMEDIATE")
-            for table in ("entries", "entry_tags", "entry_fields", "attachments", "diagnostics", "meta"):
+            for table in (
+                "entries",
+                "entry_tags",
+                "entry_fields",
+                "entry_observations",
+                "attachments",
+                "diagnostics",
+                "meta",
+            ):
                 conn.execute(f"DROP TABLE IF EXISTS {table}")
             for statement in _schema_statements():
                 conn.execute(statement)
@@ -465,6 +518,7 @@ def _populate(conn: sqlite3.Connection, scan: ScanResult) -> tuple[int, int, int
     entry_rows: list[tuple] = []
     tag_rows: list[tuple] = []
     field_rows: list[tuple] = []
+    observation_rows: list[tuple] = []
     attachment_rows: list[tuple] = []
 
     first_pk = conn.execute("SELECT coalesce(max(id), 0) + 1 FROM entries").fetchone()[0]
@@ -527,6 +581,35 @@ def _populate(conn: sqlite3.Connection, scan: ScanResult) -> tuple[int, int, int
                     continue
                 seen_fields.add(pair)
                 field_rows.append((index, key_norm, val_norm, _field_value_num(item)))
+        raw_observations = entry.fields.get("observations")
+        if isinstance(raw_observations, list):
+            for position, observation in enumerate(raw_observations):
+                if not isinstance(observation, dict):
+                    continue
+                lat, lon = _observation_coordinates(observation)
+                raw_date = observation.get("date")
+                obs_date = (
+                    raw_date.strip()
+                    if isinstance(raw_date, str) and raw_date.strip()
+                    else None
+                )
+                place = _observation_str(observation.get("place"))
+                observation_rows.append(
+                    (
+                        index,
+                        position,
+                        obs_date,
+                        lat,
+                        lon,
+                        _observation_number(observation.get("alt_m")),
+                        _observation_str(observation.get("gps_raw")),
+                        _observation_str(observation.get("asset")),
+                        _observation_str(observation.get("source")),
+                        _observation_number(observation.get("score")),
+                        place,
+                        normalize_text(place) if place else None,
+                    )
+                )
         for attachment in entry.attachments:
             attachment_rows.append(
                 (
@@ -553,12 +636,44 @@ def _populate(conn: sqlite3.Connection, scan: ScanResult) -> tuple[int, int, int
         "VALUES (?, ?, ?, ?)",
         field_rows,
     )
+    conn.executemany(
+        "INSERT INTO entry_observations(entry_id, position, obs_date, lat, lon, alt_m, "
+        "gps_raw, asset, source, score, place, place_norm) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        observation_rows,
+    )
     conn.executemany("INSERT INTO attachments VALUES (NULL, ?, ?, ?, ?, ?, ?, ?)", attachment_rows)
     conn.executemany(
         "INSERT INTO diagnostics(path, severity, message) VALUES (?, ?, ?)",
         [(d["path"], d["severity"], d["message"]) for d in scan.diagnostics],
     )
     return len(entry_rows), len(attachment_rows), len(scan.diagnostics)
+
+
+def _observation_number(value: object) -> float | None:
+    """Return a finite float for a non-bool numeric observation field."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _observation_str(value: object) -> str | None:
+    return value if isinstance(value, str) else None
+
+
+def _observation_coordinates(observation: dict) -> tuple[float | None, float | None]:
+    """Parse WGS-84 ``lat``/``lon`` only when both are finite and in range."""
+    lat = _observation_number(observation.get("lat"))
+    lon = _observation_number(observation.get("lon"))
+    if lat is None or lon is None:
+        return (None, None)
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return (None, None)
+    return (lat, lon)
 
 
 # --------------------------------------------------------------------------- #
@@ -751,6 +866,10 @@ class Query:
     collection: str | None = None
     text: str | None = None
     fields: dict[str, object] = field(default_factory=dict)
+    bbox: dict[str, float] | None = None
+    near: tuple[float, float] | None = None
+    near_raw: str | None = None
+    radius_km: float | None = None
     limit: int = 20
     offset: int = 0
     include_local: bool = False
@@ -843,11 +962,13 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
                 "OR idx.body_norm LIKE ? OR EXISTS ("
                 "SELECT 1 FROM entry_fields f WHERE f.entry_id = idx.id "
                 f"AND f.field_key NOT IN ({_TEXT_FIELD_EXCLUDED_SQL}) "
-                "AND f.value_norm LIKE ? ESCAPE '\\')"
+                "AND f.value_norm LIKE ? ESCAPE '\\') OR EXISTS ("
+                "SELECT 1 FROM entry_observations o WHERE o.entry_id = idx.id "
+                "AND o.place_norm LIKE ? ESCAPE '\\')"
             )
             params.extend(
                 [f"%{term}%", f"%{term}%", f"%{term}%", f"%{term}%",
-                 f"%{_like_literal(term)}%"]
+                 f"%{_like_literal(term)}%", f"%{_like_literal(term)}%"]
             )
             for identifier in identifiers:
                 disjuncts += f" OR {_IDENTIFIERS_MATCH}"
@@ -864,13 +985,49 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
         params.append(normalize_field_key(field_key))
         params.extend(operands)
 
+    gps_clause, gps_params = _gps_filter(query)
+    if gps_clause is not None:
+        clauses.append(gps_clause)
+        params.extend(gps_params)
+
     where = " AND ".join(clauses) if clauses else "1"
+    order_params: list[object] = []
+    if query.near is not None:
+        lat0, lon0 = query.near
+        distance_filter = ""
+        if query.bbox is not None:
+            distance_filter = (
+                " AND o.lat >= ? AND o.lat <= ? AND o.lon >= ? AND o.lon <= ?"
+            )
+            order_params.extend(
+                [
+                    query.bbox["lat_min"],
+                    query.bbox["lat_max"],
+                    query.bbox["lon_min"],
+                    query.bbox["lon_max"],
+                ]
+            )
+        order_params.extend([lat0, lon0])
+        order_by = (
+            "ORDER BY ("
+            "SELECT MIN(haversine_km(o.lat, o.lon, ?, ?)) "
+            "FROM entry_observations o "
+            "WHERE o.entry_id = idx.id AND o.lat IS NOT NULL AND o.lon IS NOT NULL"
+            + distance_filter
+            + ") ASC, (idx.doi != '') DESC, idx.captured_date DESC, "
+            "idx.title COLLATE NOCASE, idx.entry_id"
+        )
+    else:
+        order_by = (
+            "ORDER BY (idx.doi != '') DESC, idx.captured_date DESC, "
+            "idx.title COLLATE NOCASE, idx.entry_id"
+        )
     base_sql = f"""
         SELECT * FROM entries idx
         WHERE {where}
-        ORDER BY (idx.doi != '') DESC, idx.captured_date DESC, idx.title COLLATE NOCASE, idx.entry_id
+        {order_by}
     """
-    rows = index.conn.execute(base_sql, params).fetchall()
+    rows = index.conn.execute(base_sql, [*params, *order_params]).fetchall()
 
     # A work matches when any of its versions matches; when searching by DOI the
     # other versions of the same work are returned too, and the matched one is
@@ -929,9 +1086,75 @@ def search(index: Index, query: Query) -> tuple[list[WorkResult], dict]:
             "collection": query.collection,
             "text": query.text,
             "fields": dict(query.fields),
+            "bbox": dict(query.bbox) if query.bbox is not None else None,
+            "near": (
+                query.near_raw
+                if query.near_raw is not None
+                else (
+                    f"{query.near[0]},{query.near[1]}"
+                    if query.near is not None
+                    else None
+                )
+            ),
+            "radius_km": query.radius_km,
         },
     }
     return results, summary
+
+
+def _gps_filter(query: Query) -> tuple[str | None, list[object]]:
+    """Build one ``EXISTS`` clause over observations for ``bbox`` and/or ``near``.
+
+    Both conditions live in the same subquery so an observation must satisfy
+    them together when both are given, and an entry with several matching
+    observations is still returned once.
+    """
+    if query.bbox is None and query.near is None:
+        return None, []
+    conditions: list[str] = ["o.entry_id = idx.id", "o.lat IS NOT NULL", "o.lon IS NOT NULL"]
+    params: list[object] = []
+    if query.bbox is not None:
+        conditions.append("o.lat >= ? AND o.lat <= ? AND o.lon >= ? AND o.lon <= ?")
+        params.extend(
+            [
+                query.bbox["lat_min"],
+                query.bbox["lat_max"],
+                query.bbox["lon_min"],
+                query.bbox["lon_max"],
+            ]
+        )
+    if query.near is not None:
+        lat0, lon0 = query.near
+        radius = query.radius_km if query.radius_km is not None else 0.0
+        delta_lat = math.degrees(radius / EARTH_RADIUS_KM) + 1e-9
+        lat_lo = max(-90.0, lat0 - delta_lat)
+        lat_hi = min(90.0, lat0 + delta_lat)
+        conditions.append("o.lat >= ? AND o.lat <= ?")
+        params.extend([lat_lo, lat_hi])
+        if lat_lo > -90.0 and lat_hi < 90.0:
+            cos_lat = math.cos(math.radians(max(abs(lat_lo), abs(lat_hi))))
+            if cos_lat > 1e-12:
+                delta_lon = math.degrees(radius / (EARTH_RADIUS_KM * cos_lat)) + 1e-9
+                if delta_lon < 180.0:
+                    lon_lo = lon0 - delta_lon
+                    lon_hi = lon0 + delta_lon
+                    if lon_lo >= -180.0 and lon_hi <= 180.0:
+                        conditions.append("o.lon >= ? AND o.lon <= ?")
+                        params.extend([lon_lo, lon_hi])
+                    elif lon_lo < -180.0:
+                        conditions.append("(o.lon >= ? OR o.lon <= ?)")
+                        params.extend([lon_lo + 360.0, lon_hi])
+                    else:
+                        conditions.append("(o.lon >= ? OR o.lon <= ?)")
+                        params.extend([lon_lo, lon_hi - 360.0])
+        conditions.append("haversine_km(o.lat, o.lon, ?, ?) <= ?")
+        params.extend([lat0, lon0, radius])
+    clause = (
+        "EXISTS (SELECT 1 FROM entry_observations o WHERE "
+        + " AND ".join(conditions)
+        + ")"
+    )
+    return clause, params
 
 
 def list_tags(

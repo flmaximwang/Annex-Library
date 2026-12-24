@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import subprocess
 import time
 from pathlib import Path, PurePosixPath
@@ -94,6 +95,107 @@ def _validate_search_fields(fields: object) -> dict[str, object]:
     return converted
 
 
+def _finite_number(value: object, label: str) -> float:
+    """Return a finite float for a non-bool numeric value or raise ToolError."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ToolError(f"{label} must be a finite number", code="invalid_argument")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as exc:
+        raise ToolError(f"{label} must be a finite number", code="invalid_argument") from exc
+    if not math.isfinite(number):
+        raise ToolError(f"{label} must be a finite number", code="invalid_argument")
+    return number
+
+
+_BBOX_KEYS = ("lat_min", "lat_max", "lon_min", "lon_max")
+
+
+def _parse_bbox(bbox: object) -> dict[str, float]:
+    """Validate a GPS bounding box object and return floats for its four keys."""
+    if not isinstance(bbox, dict):
+        raise ToolError(
+            "bbox must be an object with lat_min, lat_max, lon_min and lon_max",
+            code="invalid_argument",
+        )
+    keys = set(bbox)
+    expected = set(_BBOX_KEYS)
+    if keys != expected:
+        missing = sorted(expected - keys)
+        extra = sorted(keys - expected)
+        detail = []
+        if missing:
+            detail.append(f"missing {', '.join(missing)}")
+        if extra:
+            detail.append(f"unexpected {', '.join(str(key) for key in extra)}")
+        raise ToolError(
+            "bbox must have exactly lat_min, lat_max, lon_min and lon_max ("
+            + "; ".join(detail)
+            + ")",
+            code="invalid_argument",
+        )
+    parsed = {
+        key: _finite_number(bbox[key], f"bbox[{key!r}]") for key in _BBOX_KEYS
+    }
+    if not (-90.0 <= parsed["lat_min"] <= parsed["lat_max"] <= 90.0):
+        raise ToolError(
+            "bbox latitude bounds must satisfy -90 <= lat_min <= lat_max <= 90",
+            code="invalid_argument",
+        )
+    if not (-180.0 <= parsed["lon_min"] <= parsed["lon_max"] <= 180.0):
+        raise ToolError(
+            "bbox longitude bounds must satisfy -180 <= lon_min <= lon_max <= 180",
+            code="invalid_argument",
+        )
+    return parsed
+
+
+def _parse_near(
+    near: object, radius_km: object
+) -> tuple[tuple[float, float] | None, str | None, float | None]:
+    """Validate ``near`` + ``radius_km`` and return (point, raw text, radius)."""
+    if near is None and radius_km is None:
+        return None, None, None
+    if near is None:
+        raise ToolError(
+            "near is required when radius_km is provided", code="invalid_argument"
+        )
+    if radius_km is None:
+        raise ToolError(
+            "radius_km is required when near is provided", code="invalid_argument"
+        )
+    if not isinstance(near, str):
+        raise ToolError(
+            'near must be a "lat,lon" string', code="invalid_argument"
+        )
+    raw = near.strip()
+    parts = raw.split(",")
+    if len(parts) != 2:
+        raise ToolError(
+            f'near must be "lat,lon" in decimal degrees: {near!r}',
+            code="invalid_argument",
+        )
+    try:
+        lat = float(parts[0].strip())
+        lon = float(parts[1].strip())
+    except ValueError as exc:
+        raise ToolError(
+            f'near must be "lat,lon" in decimal degrees: {near!r}',
+            code="invalid_argument",
+        ) from exc
+    if not (math.isfinite(lat) and math.isfinite(lon)):
+        raise ToolError("near coordinates must be finite numbers", code="invalid_argument")
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        raise ToolError(
+            "near must satisfy -90 <= lat <= 90 and -180 <= lon <= 180",
+            code="invalid_argument",
+        )
+    radius = _finite_number(radius_km, "radius_km")
+    if radius < 0:
+        raise ToolError("radius_km must be >= 0", code="invalid_argument")
+    return (lat, lon), raw, radius
+
+
 def annex_lib_search(
     manager: IndexManager,
     *,
@@ -108,6 +210,9 @@ def annex_lib_search(
     collection: str | None = None,
     text: str | None = None,
     fields: dict[str, object] | None = None,
+    bbox: dict[str, object] | None = None,
+    near: str | None = None,
+    radius_km: float | None = None,
     limit: int = 20,
     offset: int = 0,
     include_local_status: bool = False,
@@ -117,6 +222,8 @@ def annex_lib_search(
     if isbn is not None:
         isbn = isbn.strip() or None
     converted_fields = _validate_search_fields(fields) if fields is not None else {}
+    parsed_bbox = _parse_bbox(bbox) if bbox is not None else None
+    parsed_near, near_raw, parsed_radius = _parse_near(near, radius_km)
     if not any(
         [
             doi,
@@ -129,12 +236,14 @@ def annex_lib_search(
             collection,
             text,
             converted_fields,
+            parsed_bbox,
+            parsed_near,
         ]
     ):
         raise ToolError(
             "at least one search criterion is required "
             "(doi, isbn, title, author, tags, captured_from/captured_to, collection, "
-            "fields or text)",
+            "fields, text, bbox or near/radius_km)",
             code="invalid_argument",
         )
     if tags is not None:
@@ -180,6 +289,10 @@ def annex_lib_search(
         collection=collection,
         text=text,
         fields=converted_fields,
+        bbox=parsed_bbox,
+        near=parsed_near,
+        near_raw=near_raw,
+        radius_km=parsed_radius,
         limit=limit,
         offset=offset,
         include_local=include_local_status,

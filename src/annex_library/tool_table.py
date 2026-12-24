@@ -103,8 +103,13 @@ TOOLS: tuple[ToolSpec, ...] = (
             "collection enabled by config.json), metadata field filters (fields: object of "
             "key/value pairs for exact case-insensitive NFKC matches, or operator objects "
             "supporting eq, contains, gt, gte, lt and lte, combined with AND) or free text. "
+            "GPS search selects records whose observations fall inside a WGS-84 bounding box "
+            "(bbox: object with lat_min, lat_max, lon_min and lon_max) or within radius_km "
+            "kilometres of near (\"lat,lon\", using exact Haversine distance), and can be "
+            "combined with every other filter. "
             "Free text matches titles, authors, tags, summary.md body, custom metadata field "
-            "values, and stored identifier values such as ISBN. ISBN matching is hyphen- and "
+            "values, observation place names, and stored identifier values such as ISBN. "
+            "ISBN matching is hyphen- and "
             "space-insensitive. Returns works grouped by work_id with the "
             "directly matched entry_id, each version's archive locator (summary.md and "
             "metadata.json paths), metadata revision, and tracked attachments. Set "
@@ -169,6 +174,24 @@ TOOLS: tuple[ToolSpec, ...] = (
                     "(e.g. {\"sku\": {\"contains\": \"70-119\"}} or "
                     "{\"price\": {\"gte\": 100, \"lte\": 500}}). Combined with AND."
                 ),
+            ),
+            Param(
+                "bbox",
+                "object",
+                nullable=True,
+                description='GPS bounding box object: {"lat_min", "lat_max", "lon_min", "lon_max"} in WGS-84 decimal degrees.',
+            ),
+            Param(
+                "near",
+                "string",
+                nullable=True,
+                description='Center coordinate "lat,lon" in WGS-84 decimal degrees for radius search (requires radius_km).',
+            ),
+            Param(
+                "radius_km",
+                "number",
+                nullable=True,
+                description="Search radius in kilometers around near (>= 0; requires near).",
             ),
             Param("limit", "integer", default=20, description="Maximum works to return (1-100)."),
             Param("offset", "integer", default=0, description="Number of works to skip."),

@@ -34,7 +34,7 @@ from .tool_table import TOOL_BY_COMMAND, ToolSpec, build_cli_parser
 from .tools import ToolError
 
 # Object-valued tool parameters whose CLI value may also be a file or stdin.
-_PAYLOAD_FLAGS = {"--metadata", "--field-updates", "--fields"}
+_PAYLOAD_FLAGS = {"--metadata", "--field-updates", "--fields", "--bbox"}
 _PAYLOAD_HELP = (
     "Object payloads accept inline JSON, @path to read a UTF-8 JSON file, "
     "or - to read stdin."

@@ -64,56 +64,45 @@ Notes:
 Every top-level `metadata.json` key except `sources` is indexed as a searchable metadata field. Filter with exact, case-insensitive, NFKC-normalized key/value matches while preserving punctuation:
 
 - **CLI:** repeat `--field KEY=VALUE` (AND across pairs), for example `annex-lib search --library /path/to/Library --field software=docker --field status=active`. `--fields '{"software": "docker"}'` accepts a JSON object (also `@file` or `-` stdin); a malformed `--field` (missing `=` or empty key) is a `usage` error with exit code 2.
-- **MCP:** pass `fields: {"software": "docker", "status": "active"}` to `annex-lib-search`. Values must be nonempty strings, numbers, or booleans; keys must be nonempty strings. Non-object `fields`, invalid keys, blank/nested values, or other types fail with `invalid_argument`.
+- **MCP:** pass `fields: {"software": "docker", "status": "active"}` to `annex-lib-search`. Values must be nonempty strings, numbers, or booleans, or an operator object (`eq`, `contains`, `gt`, `gte`, `lt`, `lte`); keys must be nonempty strings. Non-object `fields`, invalid keys, blank/nested values, or other types fail with `invalid_argument`.
 - **Matching semantics:** values match exactly after NFKC/case-fold normalization (`DOCKER` matches `docker`, `V1.2` matches `v1.2`, but `v1 2` does not match `v1.2`). Scalar list elements each match independently (`platforms: ["linux", "macos"]` matches either), booleans/numbers match their string forms (`true`, `1`), and nested objects/empty values/null are not indexed. Multiple field pairs are combined with AND and are also ANDed with every other search criterion (`doi`, `isbn`, `title`, `author`, `tags`, dates, `collection`, `text`). The matched `fields` object is echoed in the result under `query.fields`.
+- **Nested objects and object arrays (dotted keys):** scalar sub-fields of a nested object or of the items in an object array are indexed under dotted keys `<field>.<subkey>` (for example `quotes.currency`, `observations.source`, `observations.place`, `visits.note`, `location.place`), for both `fields` filters and free-text `text` search. Arrays and nested objects themselves are preserved verbatim in `metadata.json`; arbitrary custom array-valued fields are accepted without schema errors. Custom `required` fields accept arrays, objects, numbers, and booleans as well as nonempty strings.
 
-## 6. Observations & GPS search
+## 6. Array values & GPS search
 
-Records that are observed more than once (for example a species photographed on several dates or at several locations) store those sightings in an optional top-level `observations` array in `metadata.json`. The array is validated whenever present, on any collection.
+There is **no hardcoded `observations` schema** in the core engine. The same generic mechanics work for any array-valued or nested-object metadata field on any collection; Biota's `observations` convention (see [`presets/biota/README.md`](../presets/biota/README.md)) is just one preset built on top of them.
 
-### Observation schema
+### Array values & nested objects
 
-Each observation is a JSON object; every field is optional and may be omitted or `null` (treated as absent), so an entry with only a `date`, or only an `asset`, is valid:
+- Arbitrary arrays and nested objects are stored in `metadata.json` (and echoed in `extra`) without special-casing field names; an entry with only one of them is valid.
+- Scalar sub-fields of nested objects and object-array items are indexed into `entry_fields` under dotted keys (`<field>.<subkey>`, e.g. `quotes.currency`, `observations.source`, `visits.note`, `location.place`), so `fields` filters and free-text search match them. Nested objects/lists inside a sub-field are not indexed as scalars.
+- Custom `required` fields accept arrays, objects, numbers, and booleans as well as nonblank strings; blank (`""`, whitespace-only) or `null` values fail `metadata.type.<field>`.
+- `annex-lib-edit` supports `{"<field>": {"$append": <item or list>}}` on any non-immutable top-level array field: it appends one item or extends with a list. The update is validated after patching (so appending to `quotes` still enforces quote rules), and other wrapper forms or a non-list existing value are rejected (`validation_failed`).
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `date` | string | Observation date, strict ISO `YYYY-MM-DD` (for example from EXIF `DateTimeOriginal`). |
-| `lat` | number | WGS-84 decimal latitude in `[-90, 90]`, finite. Must be paired with `lon`. |
-| `lon` | number | WGS-84 decimal longitude in `[-180, 180]`, finite. Must be paired with `lat`. |
-| `alt_m` | number | Elevation in meters, finite; may be negative. |
-| `gps_raw` | string | Raw GPS string as written by the camera, e.g. `28°40'32.23"N 121°25'54.54"E`. |
-| `asset` | string | Relative image path inside the bundle, e.g. `assets/IMG_2018.jpeg`. |
-| `source` | string | Identification source, e.g. `plantnet`, `inaturalist`, `field-photo`. |
-| `score` | number | Identification confidence, finite, e.g. `0.3965`. |
-| `place` | string | Optional reverse-geocoded place name, e.g. `Zhejiang, China`. |
+### GPS indexing & spatial search
 
-Unknown extra keys on an observation (such as `notes`, `habitat`, `observer`, `exif`, or nested objects/lists) are allowed and preserved as written; they never produce errors or warnings.
+The Library's SQLite index (schema **v7**) adds a rebuildable `entry_gps` table holding one row per WGS-84 coordinate pair found anywhere in a record's metadata — top-level `lat`/`lon`, a nested object carrying `lat`/`lon`, or an item of any object array carrying `lat`/`lon` — together with the originating field name, item position, `lat`, `lon`, and optional `alt_m`. It is rebuilt automatically when an older index schema is opened, on `annex-lib rebuild`, and by incremental refresh when bundles change; the legacy hardcoded `entry_observations` table is dropped on rebuild.
 
-### Validation rules
-
-Malformed observation entries are reported as `metadata.observations.invalid` errors by `check` and rejected by `save`/`edit` (`validation_failed`):
-
-- `date` must be a valid strict `YYYY-MM-DD` ISO date.
-- `lat` and `lon` must be provided together (or both absent/null); `lat` must be a finite number in `[-90, 90]` and `lon` in `[-180, 180]`.
-- `alt_m` and `score` must be finite numbers; `gps_raw`, `asset`, `source`, and `place` must be strings.
-- `observations` itself must be a JSON list of objects; an empty `observations: []` array is valid.
-
-### Index & GPS search
-
-The Library's SQLite index (index schema v6) adds a rebuildable `entry_observations` table holding one row per observation with the parsed coordinates, date, elevation, score, asset/source/gps_raw and normalized `place`. It is rebuilt automatically when an older index schema is opened, on `annex-lib rebuild`, and by incremental refresh when bundles change.
-
-`annex-lib search` (and `annex-lib-search`) accepts two GPS spatial filters over observations:
+`annex-lib search` (and `annex-lib-search`) accepts two GPS spatial filters over those coordinates:
 
 - `bbox`: a WGS-84 bounding box object with exactly `lat_min`, `lat_max`, `lon_min`, and `lon_max` (inclusive bounds; `lat_min <= lat_max`, `lon_min <= lon_max`). CLI: `--bbox '{...}'` accepts inline JSON, `@path/to/file.json`, or `-` for stdin.
-- `near` + `radius_km`: a radius search around the `"lat,lon"` point `near` within `radius_km` kilometres (`>= 0`), using exact Haversine distance. Both must be supplied together. CLI: `--near 28.676,121.451 --radius-km 5`.
+- `near` + `radius_km`: a radius search around the `"lat,lon"` point `near` within `radius_km` kilometres (`>= 0`), using an indexed bounding-box prefilter plus exact Haversine distance (antimeridian and polar safe). Both must be supplied together. CLI: `--near 28.676,121.451 --radius-km 5`.
 
-Both filters match a record when any single observation satisfies the GPS condition (an observation must satisfy `bbox` and `near` together when both are given), and each record is returned once regardless of how many observations match. `near` sorts results nearest-first; ties fall back to the normal result order. GPS filters combine with every other criterion (`doi`, `isbn`, `title`, `author`, `tags`, captured dates, `collection`, `fields`, `text`), and free-text `text` also matches observation `place` names (English and CJK). Entries without GPS coordinates never match GPS filters but still match normal filters. Invalid `bbox`/`near`/`radius_km` values fail with `invalid_argument` (a non-object `--bbox` payload is a `usage` error, exit code 2).
+Both filters match a record when any single coordinate pair satisfies the GPS condition (a pair must satisfy `bbox` and `near` together when both are given), and each record is returned once regardless of how many points match. `near` sorts results nearest-first; ties fall back to the normal result order. GPS filters combine with every other criterion (`doi`, `isbn`, `title`, `author`, `tags`, captured dates, `collection`, `fields`, `text`), and free-text `text` also matches dotted sub-field values such as place names (English and CJK). Entries without GPS coordinates never match GPS filters but still match normal filters. Invalid `bbox`/`near`/`radius_km` values fail with `invalid_argument` (a non-object `--bbox` payload is a `usage` error, exit code 2).
 
-### Writing observations (`save` and `edit`)
+### Generic GPS & nested date validation
 
-- **`save`:** include `observations` in the `metadata` JSON object; pass images as `--staged-files` (absolute paths, repeatable).
-- **`edit`:** patch `observations` by full-array replacement (`{"observations": [...]}`) or append one object / a list of objects with `{"observations": {"$append": ...}}`. Any other wrapper form is rejected (`validation_failed`).
-- **Staged files on `edit`:** optional repeatable `--staged-files` adds files (for example EXIF-bearing JPEG photos) to the bundle's `assets_dir` (or the bundle root when `assets_dir` is unset) through `git-annex` (`.md` still commits to Git) in the same atomic commit as the `metadata.json` update. Files are copied byte-for-byte, so raw image bytes and EXIF are preserved verbatim; when the `metadata.json` update is a no-op, staged files are still committed.
+Validation is generic and does not require any particular field name:
+
+- Any metadata object carrying `lat` or `lon` (top-level, a nested object, or an item of an object array) must have both as finite numbers with `lat ∈ [-90, 90]` and `lon ∈ [-180, 180]`, and optional `alt_m` finite; violations report `metadata.gps.invalid`.
+- Any nested object or object-array item carrying `date` must have a strict ISO `YYYY-MM-DD` date; violations report `metadata.date.invalid`. Top-level `date` is governed by the collection's `format` rules.
+- Unknown/extra fields are always preserved without error or warning. The `sources` object is exempt from GPS/date checks.
+
+### Attachments (`staged_files`)
+
+- **`save`:** include array/object fields (for example `observations`) in the `metadata` JSON object; pass images as `--staged-files` (absolute paths, repeatable).
+- **`edit`:** patch an array field by full-array replacement (`{"<field>": [...]}`) or append one item / a list with `{"<field>": {"$append": ...}}`. Optional repeatable `--staged-files` adds files (for example EXIF-bearing JPEG photos) to the bundle's `assets_dir` (or the bundle root when `assets_dir` is unset) through `git-annex` (`.md` still commits to Git) in the same atomic commit as the `metadata.json` update.
+- Files on both `save` and `edit` are copied byte-for-byte, so raw image bytes and EXIF headers are preserved verbatim; when the `metadata.json` update is a no-op, staged files are still committed.
 
 ```sh
 annex-lib edit --path Plants/ginkgo-biloba --revision "$REVISION" \

@@ -71,7 +71,7 @@ preset under `presets/`. Schema-1 checkouts must be migrated with
 
 | Command | Purpose |
 | --- | --- |
-| `search` | Find works/versions by DOI, ISBN, title, author, hierarchical tags, captured dates, collection, metadata field filters (`--field` / `--fields` / MCP `fields`), free text, or GPS bounds over `observations` (`--bbox`, or `--near lat,lon --radius-km <km>`). |
+| `search` | Find works/versions by DOI, ISBN, title, author, hierarchical tags, captured dates, collection, metadata field filters (`--field` / `--fields` / MCP `fields`, including dotted `field.subkey`), free text, or GPS bounds over any GPS-bearing metadata (`--bbox`, or `--near lat,lon --radius-km <km>`). |
 | `tags` | List the hierarchical tag tree with direct/subtree counts; filter with `--prefix` / `--collection` (CLI-only `--fmt tree`). |
 | `tag` | Add, remove, replace (`--set-tags`), or clear tags on one or more entries by `--paths`, or globally rename a tag subtree with `--rename-from` + `--rename-to`. |
 | `attachments` | List one bundle's tracked attachments and local availability by path or short `entry_id`. |
@@ -136,17 +136,24 @@ Rules that follow from this:
   with AND; `collection` accepts one name or a comma-separated list.
 * `limit` is 1–100 (default 20); `offset` is non-negative.
 * ISBN matching ignores hyphens and spaces; free `text` also matches stored
-  identifiers such as ISBN and observation `place` names.
-* GPS spatial filters search the `observations` array (see
-  [`docs/CATALOG.md`](../../docs/CATALOG.md#6-observations--gps-search)):
+  identifiers such as ISBN and dotted sub-field values such as observation
+  `place` names.
+* GPS spatial filters search every WGS-84 coordinate pair anywhere in a
+  record's metadata — top-level `lat`/`lon`, a nested object, or any object
+  array whose items carry `lat`/`lon` (see
+  [`docs/CATALOG.md`](../../docs/CATALOG.md#6-array-values--gps-search)):
   `--bbox '{"lat_min": .., "lat_max": .., "lon_min": .., "lon_max": ..}'`
-  matches observations inside an inclusive WGS-84 bounding box;
-  `--near lat,lon --radius-km <km>` matches observations within `km`
+  matches coordinates inside an inclusive WGS-84 bounding box;
+  `--near lat,lon --radius-km <km>` matches coordinates within `km`
   kilometres of the point (Haversine distance, nearest-first ordering). Both
   must be given together for a radius search, and both combine with every
   other filter (`--title`, `--tags`, `--collection`, `--field` / `--fields`,
-  `--text`, dates, …). A record matches when any single observation satisfies
-  the GPS condition, and entries without coordinates never match GPS filters.
+  `--text`, dates, …). A record matches when any single coordinate pair
+  satisfies the GPS condition, and entries without coordinates never match GPS
+  filters.
+* `--field` / `--fields` keys may be dotted `<field>.<subkey>` to address
+  scalar sub-fields of nested objects and object arrays (see below); free text
+  also matches those nested/array scalar values.
 * `--tags` accepts hierarchical `/`-separated tags of arbitrary depth and
   combines repeated tags with AND. By default each tag matches that tag and its
   descendants (`Projects` matches `Projects` and `Projects/4N课题`); pass
@@ -156,11 +163,15 @@ Rules that follow from this:
   `v1.2` but `v1 2` does not). CLI: repeat `--field KEY=VALUE` for AND-combined
   filters (for example `--field software=docker --field status=active`), or
   pass one JSON object with `--fields '{"software": "docker"}'`. MCP:
-  `fields={"software": "docker"}`. Scalar list elements match individually;
-  booleans/numbers match their string forms; nested objects, blank values, and
-  null are not indexed. Non-object `fields`, invalid keys, or non-scalar/blank
-  values fail with `invalid_argument`. A malformed `--field` (missing `=` or
-  empty key) is a `usage` error with exit code 2.
+  `fields={"software": "docker"}`. Dotted keys address scalar sub-fields of
+  nested objects and object arrays (`<field>.<subkey>`, for example
+  `observations.source`, `visits.note`, `quotes.currency`, `location.place`),
+  and free text also matches those nested/array scalar values. Scalar list
+  elements match individually; booleans/numbers match their string forms;
+  nested objects, blank values, and null are not indexed. Non-object `fields`,
+  invalid keys, or non-scalar/blank values fail with `invalid_argument`. A
+  malformed `--field` (missing `=` or empty key) is a `usage` error with exit
+  code 2.
 * Each version carries `entry_id`, `record_path`, `revision` (Git blob SHA-1 of
   `metadata.json`), `bundle`, `collection`, `kind`, `attachments`, and `extra`
   (including `metadata_path` and any `sources`).
@@ -254,21 +265,25 @@ Attachments (`--staged-files`, repeated):
   `Misc`/`SelfHosted`, `video_id`/`author`/`published` for video templates,
   and any custom template fields; it is not a fixed global identifier list.
   All other metadata fields can be patched.
-* **Appending observations:** patch `observations` with
-  `--field-updates '{"observations": {"$append": <observation object or list>}}'`
-  to append one or more observations; `{"observations": [...]}` replaces the
-  array wholesale. Other wrapper forms are rejected (`validation_failed`).
-  Observations are validated whenever present (any collection):
-  `date` must be strict ISO `YYYY-MM-DD`; `lat` in `[-90, 90]` and `lon` in
-  `[-180, 180]` must be finite numbers provided together (or both omitted);
-  optional `alt_m`/`score` are finite numbers and `gps_raw`/`asset`/`source`/
-  `place` are strings. Unknown observation fields are allowed and preserved.
+* **Appending to arrays:** patch any non-immutable array field with
+  `--field-updates '{"<field>": {"$append": <item or list>}}'`
+  to append one item or extend with a list (for example
+  `{"observations": {"$append": <observation object or list>}}`,
+  `{"visits": {"$append": {...}}}`); `{"<field>": [...]}` replaces the array
+  wholesale. Other wrapper forms or a non-list existing value are rejected
+  (`validation_failed`).
+* **Generic GPS & date validation:** any metadata object carrying `lat`/`lon`
+  (top-level, nested object, or object-array item) must provide both as finite
+  numbers with `lat ∈ [-90, 90]` and `lon ∈ [-180, 180]`, and optional `alt_m`
+  finite (`metadata.gps.invalid`); any nested object or object-array item
+  carrying `date` must be strict ISO `YYYY-MM-DD` (`metadata.date.invalid`).
+  Unknown fields are allowed and preserved.
 * **Staged files on edit:** the optional, repeatable `--staged-files`
   (absolute paths) adds files — for example EXIF-bearing photos into
   `assets/` via `git-annex` (`.md` still commits to Git) — in the same atomic
   commit as the `metadata.json` update. Files are copied byte-for-byte, so
-  raw image bytes and EXIF are preserved. Placement follows the collection's
-  `assets_dir` (bundle root when unset).
+  raw image bytes and EXIF are preserved verbatim. Placement follows the
+  collection's `assets_dir` (bundle root when unset).
 
 ### 5.4 tag
 

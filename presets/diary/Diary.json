@@ -1,0 +1,35 @@
+{
+  "schema": 2,
+  "format": {
+    "year": "^\\d{4}$",
+    "month": "^(?:0[1-9]|1[0-2])$",
+    "day": "^(?:0[1-9]|[12]\\d|3[01])$",
+    "topic": "^[a-z0-9]+(?:-[a-z0-9]+)*$",
+    "date": "YYYY-MM-dd",
+    "stage": "^(draft|library|deprecated|archived)$",
+    "captured": "YYYY-MM-dd"
+  },
+  "collections": {
+    "Diary": {
+      "bundle": "{year}/{month}/{day}/{topic}",
+      "entry_id": "DIARY-{year}-{month}-{day}_{topic}",
+      "auto_id": {
+        "template": "slug",
+        "field": "topic",
+        "allow_explicit": true
+      },
+      "assets_dir": "assets",
+      "kind": "diary-entry",
+      "required": [
+        "year",
+        "month",
+        "day",
+        "topic",
+        "title",
+        "captured",
+        "stage",
+        "tags"
+      ]
+    }
+  }
+}

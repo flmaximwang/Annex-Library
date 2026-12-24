@@ -147,6 +147,9 @@ PRESET_BUNDLES = {
         "Techniques",
         "References",
     },
+    "diary": {
+        "Diary",
+    },
 }
 
 
@@ -177,3 +180,94 @@ def test_preset_bundle_is_valid_and_merges_cleanly(bundle: str, expected: set[st
     spec = parse_spec(json.dumps(merged), source="file")
     assert spec.schema == 2
     assert set(spec.collections) == expected
+
+
+def test_diary_preset_multilevel_save_check_and_search(tmp_path: Path) -> None:
+    from annex_library.index import Index
+    from annex_library.refresh import IndexManager
+    from annex_library.tools import annex_lib_search
+    from annex_library.validation import check_catalog
+    from annex_library.writes import save_record
+    from tests.fixtures import _run, _write
+
+    diary_preset = PRESETS / "diary" / "Diary.json"
+    spec = parsed(diary_preset)
+    col = spec.collection("Diary")
+    assert col is not None
+    assert col.bundle_depth == 4
+    assert col.assets_dir == "assets"
+    assert col.kind == "diary-entry"
+
+    root = tmp_path / "DiaryRepo"
+    root.mkdir()
+    _run(root, "init", "-q", ".")
+    _run(root, "annex", "init", "-q", "diary-test")
+    _write(root, ".gitattributes", "*.png annex.largefiles=anything\n")
+    (root / "config.json").write_text(diary_preset.read_text(encoding="utf-8"), encoding="utf-8")
+    _run(root, "add", ".gitattributes", "config.json")
+    _run(root, "commit", "-qm", "init diary config")
+
+    photo = tmp_path / "sunset.png"
+    photo.write_bytes(b"\x89PNG\r\n\x1a\nfake-image")
+
+    manager = IndexManager(Index(tmp_path / "index.sqlite3", root), watch=False)
+    try:
+        res = save_record(
+            manager,
+            {
+                "collection": "Diary",
+                "year": "2026",
+                "month": "12",
+                "day": "24",
+                "topic": "winter-walk",
+                "date": "2026-12-24",
+                "title": "Winter Walk by the Lake",
+                "tags": ["life/daily", "mood/calm"],
+                "body": "Cold evening air and an orange sunset over the lake.\n",
+            },
+            [str(photo)],
+            "diary-save-1",
+            local=True,
+        )
+        assert res["status"] == "committed"
+        assert res["bundle"] == "Diary/2026/12/24/winter-walk"
+        assert res["entry_id"] == "DIARY-2026-12-24_winter-walk"
+        assert (root / "Diary/2026/12/24/winter-walk/summary.md").read_text(encoding="utf-8") == (
+            "Cold evening air and an orange sunset over the lake.\n"
+        )
+        assert (root / "Diary/2026/12/24/winter-walk/assets/sunset.png").exists()
+
+        # Also verify auto_id fallback for a non-ASCII title when topic is omitted.
+        res_auto = save_record(
+            manager,
+            {
+                "collection": "Diary",
+                "year": "2026",
+                "month": "12",
+                "day": "24",
+                "title": "冬至吃饺子",
+                "tags": ["life/food"],
+                "body": "晚上吃了韭菜鸡蛋饺子。\n",
+            },
+            None,
+            "diary-save-2",
+            local=True,
+        )
+        assert res_auto["status"] == "committed"
+        assert res_auto["bundle"].startswith("Diary/2026/12/24/item-")
+
+        _, problems = check_catalog(root)
+        assert problems == []
+
+        found = annex_lib_search(
+            manager,
+            text="orange sunset",
+            fields={"year": "2026", "month": "12", "day": "24"},
+        )
+        assert len(found["works"]) == 1
+        version = found["works"][0]["versions"][0]
+        assert version["entry_id"] == "DIARY-2026-12-24_winter-walk"
+        assert version["kind"] == "diary-entry"
+        assert [att["name"] for att in version["attachments"]] == ["sunset.png"]
+    finally:
+        manager.stop()

@@ -49,4 +49,8 @@ For a checkout that accepts all seven built-in collections, copy `config.example
 
 [`presets/roster/`](roster/README.md) provides a ready-to-merge schema-2 preset bundle for people, institutions, and organizations (`People.json`, `Institutions.json`, and `Organizations.json`), validated by `tests/test_presets.py`.
 
+## Diary preset
+
+[`presets/diary/`](diary/README.md) provides a schema-2 preset for a date-and-topic diary checkout (`Diary/<year>/<month>/<day>/<topic>/` with Markdown descriptions in `summary.md` and attachments under `assets/`), validated by `tests/test_presets.py`.
+
 See [`docs/CATALOG-CONFIG.md`](../docs/CATALOG-CONFIG.md) for the keys, format rules, templates, and error behavior, and [`migration/config/1-to-2/README.md`](../migration/config/1-to-2/README.md) when upgrading a schema-1 config.

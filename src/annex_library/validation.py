@@ -42,6 +42,9 @@ BOOK_OPTIONAL_STRINGS = {
 
 _LIST_FIELDS = frozenset({"tags", "authors"})
 _OBJECT_FIELDS = frozenset({"sources"})
+_ARRAY_OBJECT_FIELDS = frozenset({"quotes", "observations"})
+_OBSERVATION_STRINGS = ("gps_raw", "asset", "source", "place")
+_OBSERVATION_NUMBERS = ("alt_m", "score")
 _ISO_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _QUOTE_REQUIRED_FIELDS = (
@@ -219,6 +222,83 @@ def _validate_quotes(fields: dict, report, as_of: date) -> None:
             )
 
 
+def _is_finite_number(value: object) -> bool:
+    """True for a JSON number (``int``/``float``, never ``bool``) that is finite."""
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+    )
+
+
+def _validate_observations(fields: dict, report) -> None:
+    """Validate the optional standard ``observations`` array."""
+    if "observations" not in fields:
+        return
+    observations = fields["observations"]
+    if not isinstance(observations, list):
+        report(
+            "metadata.observations.invalid",
+            "observations must be a JSON list of observation objects",
+            f"Write observations as a JSON array of observation objects in {METADATA_NAME}.",
+        )
+        return
+
+    for index, obs in enumerate(observations):
+        if not isinstance(obs, dict):
+            report(
+                "metadata.observations.invalid",
+                f"observations[{index}] must be a JSON object",
+                f"Store observations[{index}] as an observation object in {METADATA_NAME}.",
+            )
+            continue
+
+        def invalid_observation(field: str, expected: str) -> None:
+            if field in obs:
+                detail = f"; got {obs[field]!r}"
+            else:
+                detail = " (missing)"
+            report(
+                "metadata.observations.invalid",
+                f"observations[{index}].{field} must be {expected}{detail}",
+                f"Set observations[{index}].{field} to {expected} in {METADATA_NAME}.",
+            )
+
+        if "date" in obs and obs["date"] is not None:
+            if parse_strict_iso_date(obs["date"]) is None:
+                invalid_observation("date", "a valid YYYY-MM-DD ISO date")
+
+        has_lat = "lat" in obs and obs["lat"] is not None
+        has_lon = "lon" in obs and obs["lon"] is not None
+        if has_lat != has_lon:
+            report(
+                "metadata.observations.invalid",
+                (
+                    f"observations[{index}].lat and observations[{index}].lon must both "
+                    "be provided together"
+                ),
+                f"Provide both lat and lon (or neither) on observations[{index}] in {METADATA_NAME}.",
+            )
+        if has_lat:
+            lat = obs["lat"]
+            if not _is_finite_number(lat) or not -90 <= lat <= 90:
+                invalid_observation("lat", "a finite number in [-90, 90]")
+        if has_lon:
+            lon = obs["lon"]
+            if not _is_finite_number(lon) or not -180 <= lon <= 180:
+                invalid_observation("lon", "a finite number in [-180, 180]")
+
+        for key in _OBSERVATION_NUMBERS:
+            if key in obs and obs[key] is not None:
+                if not _is_finite_number(obs[key]):
+                    invalid_observation(key, "a finite number")
+
+        for key in _OBSERVATION_STRINGS:
+            if key in obs and obs[key] is not None:
+                if not isinstance(obs[key], str):
+                    invalid_observation(key, "a string")
+
+
 def validate_metadata(
     bundle_rel: str,
     collection: str,
@@ -261,9 +341,13 @@ def validate_metadata(
             f"Set {key} in {METADATA_NAME}.",
         )
 
-    scalar_keys = (_SCALAR_FIELDS | set(col_spec.formats) | (required - _LIST_FIELDS - _OBJECT_FIELDS)) & fields.keys()
+    scalar_keys = (
+        _SCALAR_FIELDS
+        | set(col_spec.formats)
+        | (required - _LIST_FIELDS - _OBJECT_FIELDS - _ARRAY_OBJECT_FIELDS)
+    ) & fields.keys()
     for key in sorted(scalar_keys):
-        if key in _LIST_FIELDS or key in _OBJECT_FIELDS:
+        if key in _LIST_FIELDS or key in _OBJECT_FIELDS or key in _ARRAY_OBJECT_FIELDS:
             continue
         value = fields[key]
         if optional_url and key == "url" and value == "":
@@ -342,6 +426,7 @@ def validate_metadata(
             )
 
     _validate_quotes(fields, report, effective_date)
+    _validate_observations(fields, report)
 
     problems.extend(
         get_classification(col_spec.classification).validate_entry(

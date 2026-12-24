@@ -79,11 +79,18 @@ Search export (``--export DIR``) is a CLI-only flag on ``annex-lib search``,
 not an MCP tool parameter.
 
 Search runs over the rebuildable SQLite index of ``metadata.json`` +
-``summary.md``. Results are grouped by ``work_id``, name the matched
-``entry_id``, and carry the bundle locator, relative ``summary.md`` path,
-``metadata.json`` revision, and tracked attachments. Pass ``fields`` to filter
-by exact metadata key/value pairs and ``include_local_status=true`` for batched
-git-annex content availability.
+``summary.md``, including each record's optional ``observations`` array.
+Results are grouped by ``work_id``, name the matched ``entry_id``, and carry
+the bundle locator, relative ``summary.md`` path, ``metadata.json`` revision,
+and tracked attachments. Pass ``fields`` to filter by exact metadata key/value
+pairs, ``bbox`` or ``near`` + ``radius_km`` for GPS search over
+``observations``, and ``include_local_status=true`` for batched git-annex
+content availability.
+
+``annex-lib-edit`` accepts ``field_updates`` with
+``observations: {"$append": <observation object or list>}`` to append
+observations, plus optional ``staged_files`` (absolute paths) to add
+attachments to the bundle's assets directory in the same atomic commit.
 """
 
 

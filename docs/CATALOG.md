@@ -66,3 +66,59 @@ Every top-level `metadata.json` key except `sources` is indexed as a searchable 
 - **CLI:** repeat `--field KEY=VALUE` (AND across pairs), for example `annex-lib search --library /path/to/Library --field software=docker --field status=active`. `--fields '{"software": "docker"}'` accepts a JSON object (also `@file` or `-` stdin); a malformed `--field` (missing `=` or empty key) is a `usage` error with exit code 2.
 - **MCP:** pass `fields: {"software": "docker", "status": "active"}` to `annex-lib-search`. Values must be nonempty strings, numbers, or booleans; keys must be nonempty strings. Non-object `fields`, invalid keys, blank/nested values, or other types fail with `invalid_argument`.
 - **Matching semantics:** values match exactly after NFKC/case-fold normalization (`DOCKER` matches `docker`, `V1.2` matches `v1.2`, but `v1 2` does not match `v1.2`). Scalar list elements each match independently (`platforms: ["linux", "macos"]` matches either), booleans/numbers match their string forms (`true`, `1`), and nested objects/empty values/null are not indexed. Multiple field pairs are combined with AND and are also ANDed with every other search criterion (`doi`, `isbn`, `title`, `author`, `tags`, dates, `collection`, `text`). The matched `fields` object is echoed in the result under `query.fields`.
+
+## 6. Observations & GPS search
+
+Records that are observed more than once (for example a species photographed on several dates or at several locations) store those sightings in an optional top-level `observations` array in `metadata.json`. The array is validated whenever present, on any collection.
+
+### Observation schema
+
+Each observation is a JSON object; every field is optional and may be omitted or `null` (treated as absent), so an entry with only a `date`, or only an `asset`, is valid:
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `date` | string | Observation date, strict ISO `YYYY-MM-DD` (for example from EXIF `DateTimeOriginal`). |
+| `lat` | number | WGS-84 decimal latitude in `[-90, 90]`, finite. Must be paired with `lon`. |
+| `lon` | number | WGS-84 decimal longitude in `[-180, 180]`, finite. Must be paired with `lat`. |
+| `alt_m` | number | Elevation in meters, finite; may be negative. |
+| `gps_raw` | string | Raw GPS string as written by the camera, e.g. `28°40'32.23"N 121°25'54.54"E`. |
+| `asset` | string | Relative image path inside the bundle, e.g. `assets/IMG_2018.jpeg`. |
+| `source` | string | Identification source, e.g. `plantnet`, `inaturalist`, `field-photo`. |
+| `score` | number | Identification confidence, finite, e.g. `0.3965`. |
+| `place` | string | Optional reverse-geocoded place name, e.g. `Zhejiang, China`. |
+
+Unknown extra keys on an observation (such as `notes`, `habitat`, `observer`, `exif`, or nested objects/lists) are allowed and preserved as written; they never produce errors or warnings.
+
+### Validation rules
+
+Malformed observation entries are reported as `metadata.observations.invalid` errors by `check` and rejected by `save`/`edit` (`validation_failed`):
+
+- `date` must be a valid strict `YYYY-MM-DD` ISO date.
+- `lat` and `lon` must be provided together (or both absent/null); `lat` must be a finite number in `[-90, 90]` and `lon` in `[-180, 180]`.
+- `alt_m` and `score` must be finite numbers; `gps_raw`, `asset`, `source`, and `place` must be strings.
+- `observations` itself must be a JSON list of objects; an empty `observations: []` array is valid.
+
+### Index & GPS search
+
+The Library's SQLite index (index schema v6) adds a rebuildable `entry_observations` table holding one row per observation with the parsed coordinates, date, elevation, score, asset/source/gps_raw and normalized `place`. It is rebuilt automatically when an older index schema is opened, on `annex-lib rebuild`, and by incremental refresh when bundles change.
+
+`annex-lib search` (and `annex-lib-search`) accepts two GPS spatial filters over observations:
+
+- `bbox`: a WGS-84 bounding box object with exactly `lat_min`, `lat_max`, `lon_min`, and `lon_max` (inclusive bounds; `lat_min <= lat_max`, `lon_min <= lon_max`). CLI: `--bbox '{...}'` accepts inline JSON, `@path/to/file.json`, or `-` for stdin.
+- `near` + `radius_km`: a radius search around the `"lat,lon"` point `near` within `radius_km` kilometres (`>= 0`), using exact Haversine distance. Both must be supplied together. CLI: `--near 28.676,121.451 --radius-km 5`.
+
+Both filters match a record when any single observation satisfies the GPS condition (an observation must satisfy `bbox` and `near` together when both are given), and each record is returned once regardless of how many observations match. `near` sorts results nearest-first; ties fall back to the normal result order. GPS filters combine with every other criterion (`doi`, `isbn`, `title`, `author`, `tags`, captured dates, `collection`, `fields`, `text`), and free-text `text` also matches observation `place` names (English and CJK). Entries without GPS coordinates never match GPS filters but still match normal filters. Invalid `bbox`/`near`/`radius_km` values fail with `invalid_argument` (a non-object `--bbox` payload is a `usage` error, exit code 2).
+
+### Writing observations (`save` and `edit`)
+
+- **`save`:** include `observations` in the `metadata` JSON object; pass images as `--staged-files` (absolute paths, repeatable).
+- **`edit`:** patch `observations` by full-array replacement (`{"observations": [...]}`) or append one object / a list of objects with `{"observations": {"$append": ...}}`. Any other wrapper form is rejected (`validation_failed`).
+- **Staged files on `edit`:** optional repeatable `--staged-files` adds files (for example EXIF-bearing JPEG photos) to the bundle's `assets_dir` (or the bundle root when `assets_dir` is unset) through `git-annex` (`.md` still commits to Git) in the same atomic commit as the `metadata.json` update. Files are copied byte-for-byte, so raw image bytes and EXIF are preserved verbatim; when the `metadata.json` update is a no-op, staged files are still committed.
+
+```sh
+annex-lib edit --path Plants/ginkgo-biloba --revision "$REVISION" \
+  --field-updates '{"observations": {"$append": [{"date": "2026-06-01", "lat": 28.6765, "lon": 121.4513, "asset": "assets/IMG_2026-06.jpeg", "source": "plantnet"}]}}' \
+  --staged-files /absolute/path/IMG_2026-06.jpeg
+```
+
+See [`presets/biota/README.md`](../presets/biota/README.md) for the Biota natural-history presets and full examples.

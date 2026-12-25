@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from annex_library import cli
-from annex_library.export import MANIFEST_NAME, read_lnk_target
+from annex_library.export import MANIFEST_NAME, read_lnk_target, resolve_link_mode
 from annex_library.server import build_server
 from tests.fixtures import clone_fixture, drop_annex_content
 
@@ -38,6 +38,25 @@ def _run_text(capsys, *argv: str) -> tuple[int, str]:
 
 def _read_manifest(dest: Path) -> dict:
     return json.loads((dest / MANIFEST_NAME).read_text(encoding="utf-8"))
+
+
+def _expected_rel(rel: str, link_mode: str) -> str:
+    return f"{rel}.lnk" if link_mode == "shortcut" else rel
+
+
+def _assert_exported_entry(
+    dest: Path, rel: str, link_mode: str, expected_target: Path | None = None
+) -> Path:
+    link = dest / rel
+    if link_mode == "shortcut":
+        assert link.is_file() and not link.is_symlink()
+        if expected_target is not None:
+            assert read_lnk_target(link) == str(expected_target.resolve())
+    else:
+        assert link.is_symlink()
+        if expected_target is not None:
+            assert link.resolve() == expected_target.resolve()
+    return link
 
 
 def _search_argv(library: Path, index: Path, *args: str) -> list[str]:
@@ -96,19 +115,20 @@ def test_search_export_creates_symlinks_manifest_and_json_summary(
     assert code == 0
     assert payload["works"][0]["matched_version"] == ARXIV_ENTRY_ID
 
-    link = dest / "DOI" / ARXIV_ENTRY_ID
-    assert link.is_symlink()
-    assert link.resolve() == fixture_library.resolve() / ARXIV_BUNDLE
-    assert (link / "metadata.json").is_file()
-    assert not (dest / "DOI" / WILEY_ENTRY_ID).exists()
+    expected_mode = resolve_link_mode("auto")
+    expected_rel = _expected_rel(f"DOI/{ARXIV_ENTRY_ID}", expected_mode)
+    link = _assert_exported_entry(
+        dest, expected_rel, expected_mode, fixture_library / ARXIV_BUNDLE
+    )
+    if expected_mode == "symlink":
+        assert (link / "metadata.json").is_file()
+    assert not (dest / _expected_rel(f"DOI/{WILEY_ENTRY_ID}", expected_mode)).exists()
 
     manifest = _read_manifest(dest)
     summary = payload["export"]
-    assert summary["managed_paths"] == manifest["managed_paths"] == [
-        f"DOI/{ARXIV_ENTRY_ID}"
-    ]
+    assert summary["managed_paths"] == manifest["managed_paths"] == [expected_rel]
     assert summary["exported_count"] == manifest["exported_count"] == 1
-    assert summary["link_mode"] == manifest["link_mode"] == "symlink"
+    assert summary["link_mode"] == manifest["link_mode"] == expected_mode
     assert summary["manifest_path"] == str(dest.resolve() / MANIFEST_NAME)
     assert manifest["entries"][0]["entry_id"] == ARXIV_ENTRY_ID
 
@@ -167,10 +187,13 @@ def test_sync_and_overwrite_refresh_existing_export(
             str(dest),
         ),
     )
+    expected_mode = resolve_link_mode("auto")
+    old_rel = _expected_rel(f"DOI/{WILEY_ENTRY_ID}", expected_mode)
     assert code == 0
-    assert first["export"]["managed_paths"] == [f"DOI/{WILEY_ENTRY_ID}"]
-    old_link = dest / "DOI" / WILEY_ENTRY_ID
-    assert old_link.is_symlink()
+    assert first["export"]["managed_paths"] == [old_rel]
+    old_link = _assert_exported_entry(
+        dest, old_rel, expected_mode, fixture_library / WILEY_BUNDLE
+    )
 
     user_file = dest / "README-user.txt"
     user_file.write_text("keep me", encoding="utf-8")
@@ -192,10 +215,10 @@ def test_sync_and_overwrite_refresh_existing_export(
     )
     assert code == 0
     isbn_entry = second["works"][0]["matched_version"]
-    isbn_link_rel = f"ISBN/{isbn_entry}"
+    isbn_link_rel = _expected_rel(f"ISBN/{isbn_entry}", expected_mode)
     assert second["export"]["removed_count"] == 1
     assert second["export"]["managed_paths"] == [isbn_link_rel]
-    assert (dest / isbn_link_rel).is_symlink()
+    _assert_exported_entry(dest, isbn_link_rel, expected_mode)
     assert not old_link.exists() and not old_link.is_symlink()
     assert not (dest / "DOI").exists()
     assert user_file.read_text(encoding="utf-8") == "keep me"
@@ -355,7 +378,13 @@ def test_table_format_with_export_keeps_stdout_clean(
     )
     assert code == 0
     assert out == expected_table
-    assert (dest / "DOI" / WILEY_ENTRY_ID).is_symlink()
+    expected_mode = resolve_link_mode("auto")
+    _assert_exported_entry(
+        dest,
+        _expected_rel(f"DOI/{WILEY_ENTRY_ID}", expected_mode),
+        expected_mode,
+        fixture_library / WILEY_BUNDLE,
+    )
     manifest = _read_manifest(dest)
     assert manifest["exported_count"] == 1
 
@@ -390,7 +419,7 @@ def test_export_respects_pagination(
     assert manifest["query"]["limit"] == 1
     assert manifest["query"]["offset"] == 0
     entry = manifest["entries"][0]
-    assert (dest / entry["link_path"]).is_symlink()
+    _assert_exported_entry(dest, entry["link_path"], manifest["link_mode"])
 
 
 def test_multi_version_work_exports_only_matched_version(
@@ -416,9 +445,13 @@ def test_multi_version_work_exports_only_matched_version(
         WILEY_ENTRY_ID,
         ARXIV_ENTRY_ID,
     }
-    assert payload["export"]["managed_paths"] == [f"DOI/{WILEY_ENTRY_ID}"]
-    assert (dest / "DOI" / WILEY_ENTRY_ID).is_symlink()
-    assert not (dest / "DOI" / ARXIV_ENTRY_ID).exists()
+    expected_mode = resolve_link_mode("auto")
+    wiley_rel = _expected_rel(f"DOI/{WILEY_ENTRY_ID}", expected_mode)
+    assert payload["export"]["managed_paths"] == [wiley_rel]
+    _assert_exported_entry(
+        dest, wiley_rel, expected_mode, fixture_library / WILEY_BUNDLE
+    )
+    assert not (dest / _expected_rel(f"DOI/{ARXIV_ENTRY_ID}", expected_mode)).exists()
     manifest = _read_manifest(dest)
     assert [entry["entry_id"] for entry in manifest["entries"]] == [WILEY_ENTRY_ID]
 

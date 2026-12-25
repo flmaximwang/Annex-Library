@@ -9,7 +9,7 @@ import os
 import struct
 import subprocess
 import sys
-from pathlib import Path, PosixPath
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -79,6 +79,30 @@ def _symlink_or_skip(*args, **kwargs) -> None:
     except OSError as exc:
         _skip_if_windows_symlink_denied(exc)
         raise
+
+
+def _assert_exported_link(
+    dest: Path, rel: str, link_mode: str, expected_target: Path | None = None
+) -> None:
+    if link_mode == "shortcut":
+        link = dest / f"{rel}.lnk"
+        assert link.is_file() and not link.is_symlink()
+        if expected_target is not None:
+            assert read_lnk_target(link) == str(expected_target.resolve())
+    else:
+        link = dest / rel
+        assert link.is_symlink()
+        if expected_target is not None:
+            assert link.resolve() == expected_target.resolve()
+
+
+def _lnk_info_start(data: bytes) -> int:
+    offset = 0x4C
+    flags = struct.unpack_from("<I", data, 20)[0]
+    if flags & 0x01:
+        id_list_size = struct.unpack_from("<H", data, offset)[0]
+        offset += 2 + id_list_size
+    return offset
 
 
 def _payload_for(library: Path, tmp_path: Path, **kwargs) -> dict:
@@ -334,7 +358,9 @@ def test_export_falls_back_to_first_version_when_matched_version_is_missing(
 # --------------------------------------------------------------------------- #
 
 
-def test_filename_sanitization_and_collision_disambiguation(tmp_path: Path) -> None:
+def test_filename_sanitization_and_collision_disambiguation(
+    tmp_path: Path,
+) -> None:
     lib = tmp_path / "lib"
     lib.mkdir()
     versions = [
@@ -436,12 +462,12 @@ def test_resolve_link_mode(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_build_lnk_bytes_header_and_link_info_structure() -> None:
-    target = r"C:\资料\Library\DOI\测试论文"
+    target = r"C:\资料\Library\DOI\测试论文\📄"
     data = build_lnk_bytes(target)
 
     assert struct.unpack_from("<I", data, 0)[0] == 0x4C
     assert data[4:20] == LINK_CLSID
-    assert struct.unpack_from("<I", data, 20)[0] == 0x92
+    assert struct.unpack_from("<I", data, 20)[0] == 0x93
     assert struct.unpack_from("<I", data, 24)[0] == 0x10
     assert data[28:52] == b"\x00" * 24
     assert struct.unpack_from("<I", data, 52)[0] == 0
@@ -453,7 +479,11 @@ def test_build_lnk_bytes_header_and_link_info_structure() -> None:
     assert struct.unpack_from("<I", data, 72)[0] == 0
     assert data[-4:] == b"\x00\x00\x00\x00"
 
-    info_start = 76
+    id_list_size = struct.unpack_from("<H", data, 76)[0]
+    assert id_list_size > 0
+    assert data[78:80] == b"\x14\x00"
+    info_start = _lnk_info_start(data)
+    assert info_start == 76 + 2 + id_list_size
     (
         info_size,
         info_header_size,
@@ -482,7 +512,8 @@ def test_build_lnk_bytes_header_and_link_info_structure() -> None:
 
     ansi_bytes = data[info_start + ansi_offset : info_start + suffix_offset]
     assert ansi_bytes.endswith(b"\x00")
-    ansi_text = ansi_bytes[:-1].decode("cp1252")
+    ansi_encoding = "mbcs" if sys.platform == "win32" else "cp1252"
+    ansi_text = ansi_bytes[:-1].decode(ansi_encoding, errors="replace")
     assert "?" in ansi_text
     assert data[info_start + suffix_offset : info_start + suffix_offset + 1] == b"\x00"
 
@@ -521,8 +552,9 @@ def test_build_lnk_bytes_file_attributes_and_working_directory() -> None:
     target = r"C:\docs\paper.pdf"
     data = build_lnk_bytes(target, is_directory=False)
     assert struct.unpack_from("<I", data, 24)[0] == 0x20
-    info_size = struct.unpack_from("<I", data, 76)[0]
-    string_start = 76 + info_size
+    info_start = _lnk_info_start(data)
+    info_size = struct.unpack_from("<I", data, info_start)[0]
+    string_start = info_start + info_size
     count = struct.unpack_from("<H", data, string_start)[0]
     working_dir = data[string_start + 2 : string_start + 2 + count * 2].decode(
         "utf-16-le"
@@ -571,7 +603,13 @@ def test_read_lnk_target_rejects_malformed_files(tmp_path: Path) -> None:
     cases.append(b"\x00" * 4 + valid[4:])
     cases.append(valid[:4] + b"\x00" * 16 + valid[20:])
     cases.append(valid[:20] + struct.pack("<I", 0) + valid[24:])
-    cases.append(valid[:76] + struct.pack("<I", len(valid) + 100) + valid[80:])
+    cases.append(valid[:76] + struct.pack("<H", len(valid)) + valid[78:])
+    info_start = _lnk_info_start(valid)
+    cases.append(
+        valid[:info_start]
+        + struct.pack("<I", len(valid) + 100)
+        + valid[info_start + 4 :]
+    )
     for index, data in enumerate(cases):
         path = tmp_path / f"bad-{index}.lnk"
         path.write_bytes(data)
@@ -630,7 +668,7 @@ def test_windows_powershell_batch_uses_json_payload_without_shell_interpolation(
     def fake_run(cmd, **kwargs):
         calls.append((cmd, kwargs))
         env = kwargs["env"]
-        payload_path = PosixPath(env[export_mod._PS_PAYLOAD_ENV])
+        payload_path = Path(env[export_mod._PS_PAYLOAD_ENV])
         payload_paths.append(payload_path)
         payloads.append(json.loads(payload_path.read_text(encoding="utf-8")))
         return subprocess.CompletedProcess(cmd, 1, "", "powershell failed")
@@ -679,10 +717,10 @@ def test_windows_powershell_success_does_not_fall_back(tmp_path: Path) -> None:
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
         env = kwargs["env"]
-        payload_path = PosixPath(env[export_mod._PS_PAYLOAD_ENV])
+        payload_path = Path(env[export_mod._PS_PAYLOAD_ENV])
         items = json.loads(payload_path.read_text(encoding="utf-8"))
         for item in items:
-            link = PosixPath(item["link"])
+            link = Path(item["link"])
             link.parent.mkdir(parents=True, exist_ok=True)
             link.write_bytes(b"powershell-created")
         return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -776,7 +814,7 @@ def test_non_annex_attachments_are_probed_on_disk(tmp_path: Path) -> None:
     )
     payload = _synthetic_payload([version])
     dest = tmp_path / "Export"
-    summary = _export_with_symlinks(lib, payload, dest, link_mode="symlink")
+    summary = export_search_results(lib, payload, dest)
 
     manifest = _read_manifest(dest)
     entry = manifest["entries"][0]
@@ -927,7 +965,12 @@ def test_fetch_partial_failure_records_failed_and_errors(
     assert by_path[WILEY_PNG] == "missing"
     assert entry["missing_attachments"] == [WILEY_PNG]
     assert summary["missing_attachment_count"] == 1
-    assert (dest / "DOI" / WILEY_ENTRY_ID).is_symlink()
+    _assert_exported_link(
+        dest,
+        f"DOI/{WILEY_ENTRY_ID}",
+        summary["link_mode"],
+        library / WILEY_BUNDLE,
+    )
 
 
 def test_fetch_unfetchable_attachment_fails_gracefully(
@@ -948,7 +991,12 @@ def test_fetch_unfetchable_attachment_fails_gracefully(
     assert report["errors"]
     entry = _read_manifest(dest)["entries"][0]
     assert entry["missing_attachments"] == [WILEY_PDF]
-    assert (dest / "DOI" / WILEY_ENTRY_ID).is_symlink()
+    _assert_exported_link(
+        dest,
+        f"DOI/{WILEY_ENTRY_ID}",
+        summary["link_mode"],
+        library / WILEY_BUNDLE,
+    )
 
 
 # --------------------------------------------------------------------------- #

@@ -19,6 +19,7 @@ from annex_library import config as config_mod
 from annex_library import export as export_mod
 from annex_library import index as index_mod
 from annex_library import writes as writes_mod
+from tests.fixtures import is_windows_symlink_privilege_error
 
 SRC_DIR = Path(__file__).resolve().parents[1] / "src" / "annex_library"
 
@@ -491,20 +492,26 @@ def test_default_index_path_keeps_macos_cache_location(monkeypatch):
 def test_default_index_path_isolates_multiple_libraries(monkeypatch, tmp_path):
     for var in ("ANNEX_LIBRARY_INDEX", "XDG_CACHE_HOME", "LOCALAPPDATA"):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr(config_mod.sys, "platform", "darwin")
 
     lib_a = tmp_path / "a" / "Library"
     lib_b = tmp_path / "b" / "Library"
     lib_a.mkdir(parents=True)
     lib_b.mkdir(parents=True)
     symlink_a = tmp_path / "alias-library"
-    symlink_a.symlink_to(lib_a)
+    symlink_created = False
+    try:
+        symlink_a.symlink_to(lib_a, target_is_directory=True)
+        symlink_created = True
+    except OSError as exc:
+        if not is_windows_symlink_privilege_error(exc):
+            raise
 
+    monkeypatch.setattr(config_mod.sys, "platform", "darwin")
     path_a = config_mod.default_index_path(lib_a)
     path_b = config_mod.default_index_path(lib_b)
-    path_alias = config_mod.default_index_path(symlink_a)
     assert path_a != path_b
-    assert path_a == path_alias
+    if symlink_created:
+        assert config_mod.default_index_path(symlink_a) == path_a
     assert path_a.parent == Path.home() / "Library" / "Caches" / "annex-library"
     assert path_a.name.startswith("Library-")
     assert path_a.suffix == ".sqlite3"
